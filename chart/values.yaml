@@ -54,13 +54,14 @@ registries:
   #     # Create a mirror even when this registry does not host a chart image.
   #     always: true
 
-# Optional buildkitd.toml. Enable to configure registry mirrors used by
-# Dockerfile FROM pulls. Mirror strings must not include http:// or https://;
-# set per-mirror scheme via registryConfigs (for example http=true for the
-# package-mirror registry Service).
+# Optional buildkitd.toml for worker settings and Dockerfile FROM pulls.
 buildkitdConfig:
   enabled: true
   path: /etc/buildkit/buildkitd.toml
+  # Generate routes to chart-managed registry mirror Services. Keep this true
+  # when the mirror runs in a separate release. Set it to false for a BuildKit
+  # installation without those Services. Manual registry entries still apply.
+  usePackageMirrorRegistries: true
   # CNI network configuration for build containers, rendered as a cni.json key
   # in the buildkitd ConfigMap (mounted next to buildkitd.toml under
   # /etc/buildkit). Build steps then run in an isolated bridge network instead
@@ -80,8 +81,8 @@ buildkitdConfig:
     isDefaultGateway: true
     name: buildkit
     type: bridge
-  # Extra manual entries. Mirrors for registries are rendered
-  # automatically.
+  # Manual entries for upstreams and mirrors. Omit the scheme from mirror
+  # addresses and use registryConfigs to specify HTTP or custom TLS settings.
   registryMirrors: []
   registryConfigs: []
   system:

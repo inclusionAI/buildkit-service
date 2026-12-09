@@ -6,8 +6,7 @@ apt, yum/dnf, apk, git, Maven, and Docker/BuildKit `FROM` image pulls.
 > For the build service itself, see [buildctl-batch.md](buildctl-batch.md) (batch
 > CLI) and [buildctl-daemon.md](buildctl-daemon.md) (HTTP API).
 
-Use the minimal setup below in your images. All Services live in the
-`package-mirror` namespace and listen on port 80.
+Use the minimal setup below in your images. By default the Services live in the `package-mirror` namespace and listen on port 80. If you set `packageMirror.namespaceOverride`, use that namespace in the client URLs and in the BuildKit release's registry mirror values.
 
 The chart ships an opt-in ingress NetworkPolicy
 (`packageMirror.networkPolicy.enabled`). When enabled it allows clients from
@@ -399,16 +398,14 @@ Notes:
 
 ### Docker registry / BuildKit `FROM`
 
-Docker/BuildKit `FROM` pulls are mirrored via the buildkitd registry mirror
-config. Dockerfiles keep their original form:
+Dockerfile `FROM` pulls use buildkitd's registry mirror configuration. Keep the original registry names in the Dockerfile.
 
 ```dockerfile
 FROM ubuntu:22.04
 FROM registry.example.com/ns/image:tag
 ```
 
-BuildKit prefers the matching in-cluster registry cache and falls back to the
-origin registry when the cache/mirror is unavailable.
+BuildKit tries the configured in-cluster registry cache before the origin. See the [two-release deployment guide](buildctl-batch.md#two-helm-releases) for the settings on both sides and [how to verify the route](buildctl-batch.md#verify-registry-routing).
 
 ## Fallback when the mirror is unavailable
 
@@ -421,7 +418,7 @@ origin registry when the cache/mirror is unavailable.
 | apk | List both mirror and upstream in `/etc/apk/repositories`. |
 | git | Use `git_clone_with_fallback` above. |
 | Maven | Server-side: the cache falls back to its configured upstream itself, and returns a real upstream `429` instead of hiding it. Prefer this over a client-side second mirror. |
-| BuildKit | Put the origin registry after the package-mirror entry in the `mirrors` list. |
+| BuildKit | Keep the origin registry in `FROM`. BuildKit tries the configured mirror before the origin. |
 
 ## Metrics
 
@@ -440,26 +437,20 @@ Common metrics:
 | `package_mirror_apt_cache_hits` / `_misses` | apt request-level hit/miss counts (parsed from acng access log). |
 | `package_mirror_apt_bytes_out_total` / `_in_total` | Bytes served to clients / fetched from upstream; byte hit ratio = 1 - in/out. |
 
-The Maven backend is scraped from its own per-pod sidecar rather than the shared
-metrics Service, so its cache gauges carry a `target="maven"` label and appear
-as unlabelled aggregates in the `metrics` Service output (one replica is the
-default, so the aggregate is that replica's cache). `metrics_aggregator_scrape_up{target="package_mirror_maven"}`
-reports whether the scrape succeeded.
+Maven exposes per-Pod cache gauges through the `maven-metrics` Service on port 9300. Each registry mirror exposes Distribution request metrics on port 5001 and cache size gauges on port 9300 through its `registry-<name>-metrics` Service. These are the default ports and Service names.
+
+With separate releases, scrape the mirror Services' Pod endpoints directly. When a single release manages both BuildKit and Package Mirror, its enabled metrics aggregator includes the mirror targets. On that aggregator's `/metrics` endpoint, `metrics_aggregator_scrape_up{target="package_mirror_maven"}` reports whether the Maven scrape succeeded.
 
 ## Deployment internals
 
-The package mirror is deployed by `chart/` (shared with buildkit-service,
-gated by `packageMirror.enabled`) as three kinds of workloads:
+The shared Helm chart deploys these workloads when `packageMirror.enabled` is set. Plan their replica counts and storage independently.
 
-- Main Deployment `package-mirror`: pip, npm, apt/yum/apk, metrics containers.
-- Standalone Deployment `package-mirror-git`: git-cache (cache growth / OOM
-  cannot take down other backends).
-- Standalone Deployment `package-mirror-maven`: Reposilite (a JVM process with a
-  persistent data directory; its OOM or a full cache volume must not evict
-  pip/npm/apt-yum).
-- One StatefulSet per registry mirror (for example
-  `package-mirror-registry-dockerhub`; its Service is `registry-dockerhub`),
-  derived from the top-level `registries` section of `chart/values.yaml`.
+| Backend | Default workload | Scaling and cache lifecycle |
+|---------|------------------|-----------------------------|
+| pip, npm, apt/yum/dnf, apk | Main `package-mirror` Deployment, with the metrics sidecar | Optional HPA. Replicas use independent local caches by default. |
+| Git | `package-mirror-git` Deployment | Fixed replica count. Each replica keeps its own Git cache by default. |
+| Maven | `package-mirror-maven` Deployment running Reposilite | One replica by default. The optional PVC retains the cache across Pod replacement. |
+| Registry | One Docker Distribution StatefulSet per selected upstream in `registries` | Fixed replica count and native proxy TTL. Each replica can create its own PVC, which the chart deletes on scale-down. |
 
 Every backend gets its own Service (own DNS name, port 80).
 
@@ -546,9 +537,7 @@ mirroring trusted private Git servers and after restricting client namespaces.
 
 ## Deployment
 
-For a small evaluation, install package-mirror as its own Helm release with the
-quickstart values (separate from buildkit-service; see
-[buildctl-batch.md](buildctl-batch.md)):
+For a small evaluation, install package-mirror as its own Helm release with the Quickstart values. Follow the [two-release guide](buildctl-batch.md#two-helm-releases) to connect a BuildKit release to the registry caches.
 
 The apt-cacher-ng and git-cache images are published by the repository release
 workflow. Verify both tags before installation:
@@ -598,11 +587,7 @@ autoscaling, node-pool scheduling, and persistence explicitly for production.
 
 ### Main Deployment autoscaling and repair
 
-Autoscaling is available only for the main `package-mirror` Deployment, which
-contains the pip, npm, and apt-yum/apk backends plus their metrics and cache-GC
-sidecars. It does not target the standalone git Deployment or any registry
-StatefulSet, so their replica counts and storage lifecycle remain unchanged.
-The HPA is disabled by default and can be enabled in a production values file:
+Autoscaling is available only for the main `package-mirror` Deployment, which contains the pip, npm, and apt-yum/apk backends plus their metrics and cache-GC sidecars. Size the standalone Git and Maven Deployments and the registry StatefulSets separately. Enable the HPA for the main Deployment in a production values file.
 
 ```yaml
 packageMirror:
@@ -679,10 +664,7 @@ and its configured maximum must accommodate 40 main Pods. The four main
 Services retain `ClientIP` affinity with a 900-second timeout to improve cache
 locality while allowing clients to move away from replaced or scaled-down Pods.
 
-`packageMirror.pip.env.cacheSize` must be an integer byte count (no `1GiB`
-strings). The default `17179869184` is 16 GiB; keep it well below the
-`cache-pip` emptyDir sizeLimit (default 30Gi) because proxpi evicts lazily —
-equality guarantees kubelet evicting the whole pod.
+`packageMirror.pip.env.cacheSize` takes an integer byte count. The chart sets 16 GiB and the Quickstart profile sets 1 GiB. Keep this setting below the corresponding `cache-pip` emptyDir limit to leave room for proxpi's asynchronous eviction.
 
 For a small single-replica installation, one RWO PVC can persist the main
 pip/npm/apt caches and an embedded git cache. Disable standalone git so every
@@ -758,11 +740,7 @@ when standalone mode is disabled). Per-backend `registry.persistence` and
 `git.persistence` are recommended for production. Set global persistence to
 false to keep pip/npm/apt-yum on independent local emptyDirs.
 
-The chart sets the Registry StatefulSet claim retention policy to `Delete` for
-both deletion and scale-down. Kubernetes therefore deletes the corresponding
-PVCs when Helm removes the StatefulSet or a replica is scaled away. Whether the
-underlying volume is also deleted depends on the StorageClass reclaim policy.
-Inspect the claims and StorageClass before destructive changes:
+The chart sets the Registry StatefulSet claim retention policy to `Delete` for both deletion and scale-down. After a completed scale-down, scaling an ordinal back up creates a new cache claim and warms it from the upstream. Whether the old backing volume is deleted depends on the StorageClass reclaim policy. Inspect the claims and StorageClass before removing a StatefulSet or reducing its replica count.
 
 ```bash
 kubectl -n package-mirror get pvc
@@ -771,17 +749,16 @@ kubectl get storageclass
 
 ## Cache directories and disk isolation
 
-In-container cache paths:
+The following limits apply to node-local cache volumes. The chart defaults come from [`chart/values.yaml`](../chart/values.yaml), and the smaller evaluation limits come from [`chart/values-quickstart.yaml`](../chart/values-quickstart.yaml).
 
-| Backend | Path | emptyDir volume | Default sizeLimit |
-|---------|------|-----------------|-------------------|
-| pip | `/var/cache/proxpi` | `cache-pip` | `2Gi` |
-| npm | `/verdaccio/storage` | `cache-npm` | `2Gi` |
-| apt/yum/apk | `/var/cache/apt-cacher-ng` | `cache-apt-yum` | `2Gi` |
-| git | `/var/cache/git-mirror` | `cache-git` | `2Gi` |
-| Maven | `/app/data` | `cache-maven` | `100Gi` (emptyDir unless persistence is enabled) |
-| registry (per mirror) | `/var/lib/registry` | `cache-registry` | `2Gi` |
-| metrics | `/cache/*` (read-only) | same as above | no writes |
+| Backend | Path | emptyDir volume | Chart `sizeLimit` | Quickstart `sizeLimit` |
+|---------|------|-----------------|-------------------|------------------------|
+| pip | `/var/cache/proxpi` | `cache-pip` | `30Gi` | `2Gi` |
+| npm | `/verdaccio/storage` | `cache-npm` | `80Gi` | `2Gi` |
+| apt/yum/apk | `/var/cache/apt-cacher-ng` | `cache-apt-yum` | `160Gi` | `2Gi` |
+| git | `/var/cache/git-mirror` | `cache-git` | `200Gi` | `2Gi` |
+| Maven | `/app/data` | `cache-maven` | `100Gi` | `10Gi` |
+| registry (per mirror) | `/var/lib/registry` | `cache-registry-<name>` | `10Gi` | `2Gi` |
 
 With `packageMirror.persistence.enabled=false`, pip/npm/apt-yum use independent
 emptyDirs on the node's local disk. Registry uses emptyDir only when
@@ -804,10 +781,7 @@ Impact of a full disk / reached quota:
   `Cannot create cache files`, partial files, `File has unexpected size`, and
   metadata failures — the failure mode most likely to break clients. Keep the
   sizeLimit and client retries.
-- **git-cache**: size-based LRU GC (`maxDiskBytes` high-water, default 1Gi)
-  normally prevents fill-up; if the disk still fills, new mirror creation and
-  refreshes fail while existing bare mirrors stay readable — clients need the
-  upstream fallback.
+- **git-cache** starts LRU eviction at `maxDiskBytes` (120 GiB with chart defaults, 1 GiB with Quickstart). If the disk fills, new mirror creation and refreshes can fail while existing bare mirrors stay readable. Clients can fall back to the upstream.
 - **Maven/Reposilite**: the cache has no size-based eviction of its own. Do NOT
   point the generic `cache-gc` janitor at `/app/data` — it holds Reposilite's
   repository layout and settings database, not plain files, so deleting
@@ -815,11 +789,7 @@ Impact of a full disk / reached quota:
   and alert on usage. The `packageMirror.maven.env.quota` setting is available
   but its behaviour when reached (reject writes vs evict) has not been verified
   here, so treat the volume, not the quota, as the real bound.
-- **registry (Docker Distribution)**: the pull-through cache is cleaned by the
-  native proxy TTL scheduler. A full cache disk evicts the whole pod; BuildKit
-  `FROM` pulls fall back to the next mirror/origin or fail. Never run generic
-  file-deletion scripts against a live `/var/lib/registry` — deleting blobs
-  under Distribution desynchronizes metadata and files.
+- **Docker Distribution** expires cached content through its native proxy TTL scheduler. A full cache volume can cause failed cache writes, and failed pulls can fall back to the next mirror or origin. Deleting files directly under a live `/var/lib/registry` desynchronizes Distribution metadata and blobs.
 - **Node-level disk pressure**: even with per-emptyDir sizeLimits, the sum of
   pods, image layers, and containerd snapshots can fill `/var` and trigger
   DiskPressure evictions for the whole node.
@@ -876,11 +846,7 @@ into ConfigMaps and mounted read-only.
   Replicas do not share warm caches;
   `sessionAffinity: ClientIP` keeps a client on one replica to avoid
   cross-replica cache inconsistency.
-- pip/proxpi runs a single gunicorn worker with 8 threads (default 2 CPU /
-  4Gi). Slow upstream reads can saturate the threads and briefly time out
-  `/health`; liveness is relaxed to ~5 minutes of consecutive failures while
-  readiness stays sensitive. Scale threads first — do not switch to multiple
-  worker processes (proxpi's index/file cache bookkeeping is in-process).
+- pip/proxpi runs a single gunicorn worker with 8 threads. Slow upstream reads can saturate the threads and briefly time out `/health`. Liveness tolerates about five minutes of consecutive failures, and readiness stays sensitive. Scale threads within the worker because proxpi keeps its index and file bookkeeping in-process.
 - apt/yum content is only cached when the upstream is HTTP; HTTPS is tunnelled
   via CONNECT and passes through uncached. Default remap upstreams are all
   HTTP.
@@ -905,10 +871,7 @@ into ConfigMaps and mounted read-only.
   validates host and repo path against traversal, but it can reach arbitrary
   external Git hosts — restrict egress via cluster network policy in
   production.
-- git-cache defaults to 4 active requests, 1 concurrent first-time clone, and a
-  1Gi memory limit. For large repositories, raise memory/cache limits, lower
-  concurrency, or add replicas
-  instead of only raising memory.
+- For large Git repositories, tune `packageMirror.git.env.maxActiveRequests` and `maxConcurrentClones` together with the memory limit and cache capacity. The Quickstart profile lowers both concurrency limits for small clusters.
 - For private package publishing, per-team indexes, or auth, switch pip to
   devpi or enable verdaccio authentication/publishing separately.
 - Maven replicas also do not share a warm cache (each owns its `/app/data`), so

@@ -1,12 +1,12 @@
 # BuildKit Service
 
-Distributed image build and package mirror services for agentic infrastructure.It batch-builds Dockerfiles into OCI / [Nydus](https://github.com/dragonflyoss/nydus) images, pushes them to any OCI registry, and ships an in-cluster package cache (pip / npm / apt / yum / apk / git / container registry) that dramatically speeds up dependency installation during builds.
+Distributed image build and package mirror services for agentic infrastructure. BuildKit Service batch-builds Dockerfiles into OCI / [Nydus](https://github.com/dragonflyoss/nydus) images, pushes them to any OCI registry, and provides in-cluster caches for dependency downloads and base image pulls.
 
 ## Features
 
 - **Batch builds**: `buildctl-batch` CLI drives large Dockerfile build sets across a horizontally scalable pool of buildkitd workers, with retries, failure export, and consistent-hash worker scheduling.
 - **HTTP build API**: `buildctl-daemon` accepts a single Dockerfile context zip per request, supports OCI / Nydus / dual-format output, FIFO build queues (modes), and rendezvous-hash registry routing for sharding pushes across multiple registries.
-- **Package mirror**: in-cluster caches for pip, npm, apt/yum/dnf, apk, git, and pull-through container registry mirrors — with graceful fallback to upstreams.
+- **Package mirror**: in-cluster caches for pip, npm, apt/yum/dnf, apk, Git, Maven, and pull-through container registry mirrors — with graceful fallback to upstreams.
 - **Nydus support**: built on [Nydus](https://github.com/dragonflyoss/nydus), enabling lazy-pulling container images.
 - **Cloud neutral**: plain Kubernetes + Helm; works on any cloud or on-premises cluster. Any OCI registry (Docker Hub, ghcr.io, Harbor, ACR, ECR, GAR, ...) can be a build target or mirror upstream.
 - **P2P preheating**: optional [Dragonfly](https://d7y.io) image preheating ([docs/preheat.md](docs/preheat.md)).
@@ -37,7 +37,7 @@ Distributed image build and package mirror services for agentic infrastructure.I
 - Cluster egress to GHCR, Docker Hub, and the target registry
 - About 4 CPU, 8 GiB memory, and 20 GiB ephemeral storage for this evaluation
 
-The chart defaults to one replica per workload, node-local caches, no PVC, and no dedicated-node selectors. [chart/values-quickstart.yaml](chart/values-quickstart.yaml) adds tighter API and cache limits for a small development cluster. Size and isolate production workers using the guidance in [docs/buildctl-batch.md](docs/buildctl-batch.md#recommended-node-pools).
+The [Quickstart profile](chart/values-quickstart.yaml) uses one replica per workload, node-local caches, and smaller cache and API limits for a development cluster. Size and isolate production workers using the guidance in [docs/buildctl-batch.md](docs/buildctl-batch.md#recommended-node-pools).
 
 The default service image is published by the release workflow. Verify that it is available before installing:
 
@@ -61,7 +61,7 @@ Otherwise use the published default:
 SERVICE_IMAGE='ghcr.io/inclusionai/buildkit-service/buildctl-daemon:latest'
 ```
 
-Install the build service without the optional package mirrors:
+Install the build service on its own. The two mirror settings below disable both the mirror workloads and the generated registry routes.
 
 ```bash
 TOKEN="$(openssl rand -hex 32)"
@@ -70,6 +70,8 @@ helm upgrade --install buildkit-service ./chart \
   --namespace buildkit-service --create-namespace \
   --values ./chart/values-quickstart.yaml \
   --set packageMirror.enabled=false \
+  --set buildkitdConfig.usePackageMirrorRegistries=false \
+  --set-string image="$SERVICE_IMAGE" \
   --set-string buildctlDaemon.image="$SERVICE_IMAGE" \
   --set-string buildctlDaemon.auth.token="$TOKEN"
 
@@ -103,7 +105,7 @@ curl --fail-with-body -sS -X POST \
   http://127.0.0.1:18080/v1/builds
 ```
 
-Production targets should use an authenticated OCI registry and immutable image tags. Install the package mirrors separately when needed; see [docs/package-mirror.md](docs/package-mirror.md).
+Production targets should use an authenticated OCI registry and immutable image tags. To add package and registry caches, follow the [two-release deployment guide](docs/buildctl-batch.md#two-helm-releases).
 
 For a private target registry, create a Docker config Secret instead of putting credentials in Helm values or shell arguments:
 
@@ -128,7 +130,7 @@ The referenced Docker config controls target push and manifest-check credentials
 | --- | --- |
 | Batch-build / convert many Dockerfiles (CLI) | [docs/buildctl-batch.md](docs/buildctl-batch.md) |
 | Submit single builds over HTTP | [docs/buildctl-daemon.md](docs/buildctl-daemon.md) |
-| Speed up pip / npm / apt / yum / apk / git in Dockerfiles | [docs/package-mirror.md](docs/package-mirror.md) |
+| Cache package downloads, Git clones, and `FROM` image pulls | [docs/package-mirror.md](docs/package-mirror.md) |
 | Monitor workers, queues, capacity, logs and traces | [docs/observability.md](docs/observability.md) |
 | Preheat images into a Dragonfly P2P cluster | [docs/preheat.md](docs/preheat.md) |
 

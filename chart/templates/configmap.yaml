@@ -21,7 +21,11 @@ data:
       format = "json"
     {{- end }}
     {{- $mirrorNamespace := include "buildkit-service.packageMirror.namespace" . }}
-    {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+    {{- $selectedMirrors := list }}
+    {{- /* Upgrades that reuse older release values can omit this setting. */}}
+    {{- if ne .Values.buildkitdConfig.usePackageMirrorRegistries false }}
+    {{- $selectedMirrors = include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+    {{- end }}
     {{- range $index, $entry := $selectedMirrors }}
     {{- if not $entry.host }}
     {{- fail (printf "selected registry mirror[%d].host is required" $index) }}

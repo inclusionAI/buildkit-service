@@ -223,24 +223,17 @@ tail -n 1 /tmp/logs.jsonl
 
 ## BuildKit registry mirror
 
-Dependency-install acceleration (pip/npm/apt/yum/apk/git) is covered by
-[package-mirror](package-mirror.md). This section covers `FROM` image pulls.
-
-Dockerfile `FROM` pulls are executed by buildkitd, so registry mirrors must be
-configured in buildkitd's `buildkitd.toml`, not on `buildctl`. The Helm chart
-can generate and mount this config:
+Configure package clients used by Dockerfile `RUN` instructions as described in [Package Mirror](package-mirror.md). Dockerfile `FROM` pulls use the registry settings in buildkitd's `buildkitd.toml`. The chart generates and mounts that file with the following defaults.
 
 ```yaml
 buildkitdConfig:
   enabled: true
+  usePackageMirrorRegistries: true
 ```
 
-The default configuration covers Docker Hub. Other registries declared in the
-`registries` section get a pull-through cache when `mirror.always: true` (or
-when they host a chart image). With mirrors enabled, Dockerfiles
-keep their original `FROM` lines; BuildKit prefers the in-cluster
-package-mirror registry cache and falls back to the origin registry when the
-mirror is unavailable. For example:
+`packageMirror.enabled` controls the mirror workloads in the current release. `buildkitdConfig.usePackageMirrorRegistries` controls the routes generated for buildkitd, including routes to Services in a separate release. It defaults to `true`, including when an upgrade reuses values from before the setting was added. Set it to `false` for a BuildKit-only installation. The chart still mounts the worker configuration and applies manual entries from `buildkitdConfig.registryMirrors` and `buildkitdConfig.registryConfigs`. When configuring an individual origin manually alongside generated routes, set `mirror.enabled: false` for that origin in the BuildKit release's `registries` list.
+
+The chart configures a pull-through cache for Docker Hub by default. To add an upstream, append an entry like the one below to the complete `registries` list. Helm replaces this list when a values file supplies it. Setting `mirror.always: true` selects the cache independently of the worker image registry. Dockerfiles keep their original `FROM` lines, and buildkitd tries the configured mirror before the origin.
 
 ```yaml
 registries:
@@ -311,70 +304,56 @@ The package-mirror helper images (apt-cacher-ng, git-cache) are built from
 
 ### Two Helm releases
 
-`chart/` contains both the buildkit-service and package-mirror workloads. In
-production, install them as two Helm releases with independent lifecycles:
+`chart/` can deploy BuildKit and its caches as two Helm releases with independent lifecycles.
 
-- `buildkit-service` release: buildkitd, buildctl-daemon, metrics-aggregator,
-  and the buildkitd registry mirror config.
-- `package-mirror` release: pip/npm/apt-yum/apk/git/registry mirror caches.
+- The `buildkit-service` release runs buildkitd, buildctl-daemon, and the metrics aggregator, and configures registry routing for the workers.
+- The `package-mirror` release runs pip, npm, apt/yum/dnf, apk, Git, Maven, and registry caches.
+
+For a fresh installation, install the mirror release first so its Services exist when workers start using them. This example uses the Quickstart sizing profile and generates a new API token. For production sizing and storage settings, see the [worker guidance](#recommended-node-pools) and [cache guidance](package-mirror.md#deployment).
 
 ```bash
+MIRROR_NAMESPACE=package-mirror
 TOKEN="$(openssl rand -hex 32)"
 
-# 1. Install/upgrade package-mirror (BuildKit-side workloads disabled)
-helm --kubeconfig $BUILDCTL_KUBECONFIG \
+helm --kubeconfig "$BUILDCTL_KUBECONFIG" \
   upgrade --install package-mirror ./chart \
-  --namespace package-mirror \
+  --namespace "$MIRROR_NAMESPACE" \
   --create-namespace \
+  --values ./chart/values-quickstart.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
-  --set packageMirror.namespaceOverride=package-mirror
+  --set-string packageMirror.namespaceOverride="$MIRROR_NAMESPACE"
 
-# 2. Install/upgrade buildkit-service (package-mirror workloads disabled)
-helm --kubeconfig $BUILDCTL_KUBECONFIG \
+helm --kubeconfig "$BUILDCTL_KUBECONFIG" \
   upgrade --install buildkit-service ./chart \
   --namespace buildkit-service \
   --create-namespace \
+  --values ./chart/values-quickstart.yaml \
   --set buildkit.enabled=true \
   --set packageMirror.enabled=false \
+  --set-string packageMirror.namespaceOverride="$MIRROR_NAMESPACE" \
+  --set buildkitdConfig.usePackageMirrorRegistries=true \
   --set-string buildctlDaemon.auth.token="$TOKEN"
 ```
 
-Helm upgrades that change the token automatically roll the daemon Pod because
-the token checksum is part of its PodTemplate. Keep `TOKEN` available to API
-clients; generating a different value without upgrading the release has no
-effect.
+Use the same `registries` list and `packageMirror.namespaceOverride` in both releases. Put custom registry entries in a shared values file and set `mirror.always: true` for each mirror you want the releases to share. This makes both releases select the same mirror even when they use different `image` values.
 
-Diff before upgrading:
+To connect an existing BuildKit-only release to a mirror, update its deployment values with `buildkitdConfig.usePackageMirrorRegistries: true` and the matching `packageMirror.namespaceOverride`. Upgrade with the existing image, token, and the rest of that release's settings.
+
+Before upgrading, use `helm template` with the same release name, namespace, and values to preview the manifests. Configuration changes roll the buildkitd Deployment through its ConfigMap checksum.
+
+#### Verify registry routing
+
+Check the Docker Hub mirror hostname in the buildkitd ConfigMap and confirm the matching Service has ready endpoints.
 
 ```bash
-helm --kubeconfig $BUILDCTL_KUBECONFIG \
-  template package-mirror ./chart \
-  --namespace package-mirror \
-  --set buildkit.enabled=false \
-  --set packageMirror.enabled=true \
-  --set packageMirror.namespaceOverride=package-mirror \
-  | kubectl --kubeconfig $BUILDCTL_KUBECONFIG diff -f -
-
-helm --kubeconfig $BUILDCTL_KUBECONFIG \
-  template buildkit-service ./chart \
-  --namespace buildkit-service \
-  --set buildkit.enabled=true \
-  --set packageMirror.enabled=false \
-  --set-string buildctlDaemon.auth.token="$TOKEN" \
-  | kubectl --kubeconfig $BUILDCTL_KUBECONFIG diff -f -
+kubectl --kubeconfig "$BUILDCTL_KUBECONFIG" --namespace buildkit-service \
+  get configmap buildkit-service-buildkitd -o 'jsonpath={.data.buildkitd\.toml}{"\n"}'
+kubectl --kubeconfig "$BUILDCTL_KUBECONFIG" --namespace "$MIRROR_NAMESPACE" \
+  get endpointslices -l kubernetes.io/service-name=registry-dockerhub -o yaml
 ```
 
-Notes:
-
-- Install the package-mirror release first: buildkitd's registry mirror config
-  references `registry-*.package-mirror.svc.cluster.local`.
-- Both releases share `chart/values.yaml` but are trimmed via
-  `buildkit.enabled` / `packageMirror.enabled`.
-- Keep `packageMirror.namespaceOverride=package-mirror` explicit to avoid
-  confusion when the release namespace differs from the target namespace.
-- To upgrade only the buildkit image or buildctl-daemon, run only the second
-  command; to change only the caches, run only the first.
+To confirm a cache hit in a test environment, build from a fixed base image digest on a worker with an empty content store and observe the mirror requests. Repeat with another empty worker reaching the same mirror replica and confirm the cached blob is served without another upstream blob download. The [kind E2E guide](../tests/e2e/README.md#assertions) describes checks with a controlled upstream and request counters.
 
 ### Debugging
 
