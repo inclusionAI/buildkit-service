@@ -110,7 +110,7 @@ func TestDaemonCLIMapsExplicitFlags(t *testing.T) {
 
 func TestDaemonCLIHelpText(t *testing.T) {
 	want := map[string]string{
-		"durable-entry":                    "serve the shared PostgreSQL-backed ADX build intake without starting workers",
+		"durable-entry":                    "serve the shared PostgreSQL-backed build intake without starting workers",
 		"durable-scope":                    "shared durable entry scope",
 		"durable-max-queued-builds":        "database-wide upper bound for nonterminal builds and upload reservations; set both queue limits to 0 to disable database-wide queue quotas",
 		"durable-max-queued-bytes":         "database-wide upper bound for nonterminal build input bytes and upload reservations; set both queue limits to 0 to disable database-wide queue quotas",

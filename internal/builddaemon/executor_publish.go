@@ -19,7 +19,7 @@ import (
 )
 
 func newExecutorPublisher(cfg Config) (*registryImageChecker, error) {
-	if cfg.Executor.tagPrefix == "" || strings.HasPrefix(cfg.Executor.tagPrefix, "adx-") || cfg.Executor.publisherConfig == "" {
+	if cfg.Executor.tagPrefix == "" || strings.HasPrefix(cfg.Executor.tagPrefix, "durable-") || cfg.Executor.publisherConfig == "" {
 		return nil, errors.New("publication requires a final tag prefix and publisher Docker config directory")
 	}
 	info, err := os.Stat(cfg.Executor.publisherConfig)
@@ -47,7 +47,7 @@ func publicationRefs(raw, attempt, repo, prefix string) (string, string, error) 
 	if err != nil {
 		return "", "", err
 	}
-	if !slices.Contains(strings.Split(repo, ","), reference.TrimNamed(n).String()) || !strings.HasPrefix(n.(reference.Tagged).Tag(), prefix) || strings.HasPrefix(n.(reference.Tagged).Tag(), "adx-") {
+	if !slices.Contains(strings.Split(repo, ","), reference.TrimNamed(n).String()) || !strings.HasPrefix(n.(reference.Tagged).Tag(), prefix) || strings.HasPrefix(n.(reference.Tagged).Tag(), "durable-") {
 		return "", "", errors.New("destination outside exclusive pilot repository or uses reserved attempt tag")
 	}
 	src, err := reference.WithTag(reference.TrimNamed(n), attempt)

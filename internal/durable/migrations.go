@@ -1,4 +1,4 @@
-// Package durable 实现 ADX 持久化构建的接单存储：PostgreSQL 任务表与
+// Package durable 实现持久化构建的接单存储：PostgreSQL 任务表与
 // 按实例分片的文件服务。T02 交付范围见 buildctl-daemon-durable-execution-todo.md。
 package durable
 

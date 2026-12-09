@@ -1317,14 +1317,14 @@ observability:
     enabled: false
     labels:
       grafana_dashboard: "1"
-adx:
+durableExecution:
   enabled: false
   daemonImage: ""       # Contains buildctl-daemon, sh and curl.
   filestoreImage: ""    # Contains buildctl-filestore.
   secretName: ""        # Keys: database-url, api-token, shard-token
-  scope: adx
+  scope: durable
   defaultMode: default_mode
-  pool: adx
+  pool: durable
   # Label and taint the dedicated control-plane nodes with this key/value.
   nodeSelector: {buildkit-service.io/pool: control-plane}
   tolerations:

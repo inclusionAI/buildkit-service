@@ -47,7 +47,7 @@ func TestSolveHistoryRequiresPositiveEvidence(t *testing.T) {
 }
 
 func TestLegacySolveRequiresSameWorkerAndObservedRef(t *testing.T) {
-	ref := "adx-build-1-oci"
+	ref := "durable-build-1-oci"
 	gone := status.Error(codes.Unknown, "no such job "+ref)
 	active := &control.StatusResponse{Vertexes: []*control.Vertex{{Name: "RUN"}}}
 	for _, tc := range []struct {

@@ -21,13 +21,13 @@ import (
 func TestPrivateAttemptAndExclusiveTarget(t *testing.T) {
 	const repo = "registry.example.test/pilot/app"
 	const prefix = "trial-"
-	one, final, err := publicationRefs(repo+":trial-one", "adx-first-1-oci", repo, prefix)
-	two, _, other := publicationRefs(repo+":trial-one", "adx-first-2-oci", repo, prefix)
+	one, final, err := publicationRefs(repo+":trial-one", "durable-first-1-oci", repo, prefix)
+	two, _, other := publicationRefs(repo+":trial-one", "durable-first-2-oci", repo, prefix)
 	if err != nil || other != nil || one == two || one == final || final != repo+":trial-one" {
 		t.Fatal(one, two, final, err, other)
 	}
-	for _, target := range []string{repo + ":latest", repo + ":adx-first-1-oci", repo + "-other:trial-one", "docker.io/library/demo:trial-one"} {
-		if _, _, err := publicationRefs(target, "adx-first-1-oci", repo, prefix); err == nil {
+	for _, target := range []string{repo + ":latest", repo + ":durable-first-1-oci", repo + "-other:trial-one", "docker.io/library/demo:trial-one"} {
+		if _, _, err := publicationRefs(target, "durable-first-1-oci", repo, prefix); err == nil {
 			t.Errorf("accepted out-of-scope target %s", target)
 		}
 	}
@@ -71,7 +71,7 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			var mu sync.Mutex
 			var puts []string
-			available := map[string]bool{"adx-oci": true, "adx-nydus": true, hash: true}
+			available := map[string]bool{"durable-oci": true, "durable-nydus": true, hash: true}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -121,7 +121,7 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 			repo := host + "/test/image"
 			store := &directPublicationTestStore{}
 			for _, stage := range []string{"oci", "nydus"} {
-				store.pending = append(store.pending, durable.Publication{ID: "build", Stage: stage, Phase: "selected", Digest: hash, Source: repo + ":adx-" + stage, Target: repo + ":out-" + stage})
+				store.pending = append(store.pending, durable.Publication{ID: "build", Stage: stage, Phase: "selected", Digest: hash, Source: repo + ":durable-" + stage, Target: repo + ":out-" + stage})
 			}
 			x := &buildExecutor{cfg: Config{Executor: executorConfig{repository: "first.example/test/image," + repo, tagPrefix: "out-"}}, store: store, publication: newTestRegistryImageChecker(t, host, time.Second, ""), publicationSlots: make(chan struct{}, 1)}
 			l := &durable.ExecutionLease{Build: &durable.BuildRecord{ID: "build", ImageType: imageTypeBoth}}
@@ -171,12 +171,12 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 func TestPublicationTargetsFollowSubmittedRepository(t *testing.T) {
 	const repos = "one.example/team/image,two.example/team/image"
 	for _, repo := range []string{"one.example/team/image", "two.example/team/image"} {
-		src, dst, err := publicationRefs(repo+":trial-one", "adx-attempt", repos, "trial-")
-		if err != nil || src != repo+":adx-attempt" || dst != repo+":trial-one" {
+		src, dst, err := publicationRefs(repo+":trial-one", "durable-attempt", repos, "trial-")
+		if err != nil || src != repo+":durable-attempt" || dst != repo+":trial-one" {
 			t.Fatalf("%s: %s %s %v", repo, src, dst, err)
 		}
 	}
-	if _, _, err := publicationRefs("three.example/team/image:trial-one", "adx-attempt", repos, "trial-"); err == nil {
+	if _, _, err := publicationRefs("three.example/team/image:trial-one", "durable-attempt", repos, "trial-"); err == nil {
 		t.Fatal("unlisted repository accepted")
 	}
 }

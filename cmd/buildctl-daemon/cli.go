@@ -32,8 +32,8 @@ func newDaemonApp(run daemonRunner) *cli.App {
 		Usage: "HTTP API daemon for direct BuildKit image builds",
 		Flags: append(builddaemon.ExecutorFlags(), []cli.Flag{
 
-			&cli.BoolFlag{Name: "durable-entry", Usage: "serve the shared PostgreSQL-backed ADX build intake without starting workers"},
-			&cli.StringFlag{Name: "durable-scope", Value: "adx", Usage: "shared durable entry scope"},
+			&cli.BoolFlag{Name: "durable-entry", Usage: "serve the shared PostgreSQL-backed build intake without starting workers"},
+			&cli.StringFlag{Name: "durable-scope", Value: "durable", Usage: "shared durable entry scope"},
 			&cli.Int64Flag{Name: "durable-max-queued-builds", Value: 1000, Usage: "database-wide upper bound for nonterminal builds and upload reservations; set both queue limits to 0 to disable database-wide queue quotas"},
 			&cli.Int64Flag{Name: "durable-max-queued-bytes", Value: 128 << 30, Usage: "database-wide upper bound for nonterminal build input bytes and upload reservations; set both queue limits to 0 to disable database-wide queue quotas"},
 			&cli.DurationFlag{Name: "durable-sync-wait-ttl", Value: 30 * time.Second, Usage: "cancel an unfinished synchronous build if its waiting HTTP owner stops renewing"},

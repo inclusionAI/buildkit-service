@@ -73,7 +73,7 @@ func (l *ExecutionLease) SolveRef(stage string) string {
 }
 
 func solveRef(id string, generation int64, stage string) string {
-	return fmt.Sprintf("adx-%s-%d-%s", id, generation, stage)
+	return fmt.Sprintf("durable-%s-%d-%s", id, generation, stage)
 }
 
 func (s *Store) RenewExecution(ctx context.Context, l *ExecutionLease, ttl time.Duration) error {

@@ -1,22 +1,22 @@
-{{- if .Values.adx.enabled }}
-{{- $a := .Values.adx }}
-{{- $base := printf "%s-adx" .Release.Name }}
+{{- if .Values.durableExecution.enabled }}
+{{- $a := .Values.durableExecution }}
+{{- $base := printf "%s-durable" .Release.Name }}
 {{- $urls := dict }}
 {{- $writes := list }}
 {{- range $shard := $a.filestore.shards }}
-{{- $id := required "ADX shard ID is required" $shard.id }}
-{{- if hasKey $urls $id }}{{ fail (printf "duplicate ADX shard ID: %s" $id) }}{{ end }}
+{{- $id := required "Durable shard ID is required" $shard.id }}
+{{- if hasKey $urls $id }}{{ fail (printf "duplicate durable shard ID: %s" $id) }}{{ end }}
 {{- $_ := set $urls $id (printf "http://%s-shard-%s:9011" $base $id) }}
 {{- if or (not (hasKey $shard "writable")) $shard.writable }}{{ $writes = append $writes $id }}{{ end }}
 {{- end }}
-{{- if not $writes }}{{ fail "adx.filestore.shards must contain a writable shard" }}{{ end }}
-{{- if or (lt (int $a.executor.concurrency) 1) (gt (int $a.executor.concurrency) (int $a.poolConcurrency)) }}{{ fail "executor concurrency must be positive and <= adx.poolConcurrency" }}{{ end }}
-{{- if or (lt (int $a.entry.replicas) 0) (lt (int $a.executor.replicas) 0) (lt (int $a.entry.uploadConcurrency) 1) (lt (int $a.filestore.maxConcurrent) 1) }}{{ fail "ADX replicas must be nonnegative and per-Pod concurrency positive" }}{{ end }}
-{{- $secret := required "adx.secretName is required" $a.secretName }}
+{{- if not $writes }}{{ fail "durableExecution.filestore.shards must contain a writable shard" }}{{ end }}
+{{- if or (lt (int $a.executor.concurrency) 1) (gt (int $a.executor.concurrency) (int $a.poolConcurrency)) }}{{ fail "executor concurrency must be positive and <= durableExecution.poolConcurrency" }}{{ end }}
+{{- if or (lt (int $a.entry.replicas) 0) (lt (int $a.executor.replicas) 0) (lt (int $a.entry.uploadConcurrency) 1) (lt (int $a.filestore.maxConcurrent) 1) }}{{ fail "Durable replicas must be nonnegative and per-Pod concurrency positive" }}{{ end }}
+{{- $secret := required "durableExecution.secretName is required" $a.secretName }}
 {{- range $role := list "entry" "executor" }}
 {{- $cfg := index $a $role }}
 {{- $entry := eq $role "entry" }}
-{{- $selector := dict "adx.buildkit/instance" $.Release.Name "adx.buildkit/role" $role }}
+{{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/role" $role }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,7 +51,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ $role }}
-          image: {{ required "adx.daemonImage is required" $a.daemonImage | quote }}
+          image: {{ required "durableExecution.daemonImage is required" $a.daemonImage | quote }}
           {{- if $entry }}
           command: [sh, -ec, 'mkdir -p /data/work && rm -f /data/work/.draining && exec buildctl-daemon "$@"', entry]
           {{- else }}
@@ -81,7 +81,7 @@ spec:
             - "--executor-publication-concurrency=32"
             {{- if $cfg.publishRepositories }}
             - {{ printf "--executor-publish-repository=%s" $cfg.publishRepositories | quote }}
-            - {{ printf "--executor-publish-tag-prefix=%s" (required "adx.executor.publishTagPrefix required for push" $cfg.publishTagPrefix) | quote }}
+            - {{ printf "--executor-publish-tag-prefix=%s" (required "durableExecution.executor.publishTagPrefix required for push" $cfg.publishTagPrefix) | quote }}
             - "--publication-docker-config=/registry"
             {{- end }}
             {{- end }}
@@ -118,7 +118,7 @@ spec:
             {{- else }}
             - name: BUILDCTL_EXECUTOR_WORKERS
               valueFrom:
-                configMapKeyRef: {name: {{ required "adx.executor.workersConfigMap is required" $cfg.workersConfigMap | quote }}, key: workers.json}
+                configMapKeyRef: {name: {{ required "durableExecution.executor.workersConfigMap is required" $cfg.workersConfigMap | quote }}, key: workers.json}
             {{- if $cfg.publishRepositories }}
             - {name: DOCKER_CONFIG, value: /registry}
             {{- end }}
@@ -134,7 +134,7 @@ spec:
         {{- if and (not $entry) $a.executor.publishRepositories }}
         - name: registry
           secret:
-            secretName: {{ required "adx.executor.dockerConfigSecret required for push" $a.executor.dockerConfigSecret }}
+            secretName: {{ required "durableExecution.executor.dockerConfigSecret required for push" $a.executor.dockerConfigSecret }}
             items: [{key: .dockerconfigjson, path: config.json}]
         {{- end }}
 {{- end }}
@@ -145,7 +145,7 @@ metadata:
   name: {{ $base }}-entry
   namespace: {{ include "buildkit-service.namespace" . }}
 spec:
-  selector: {adx.buildkit/instance: {{ .Release.Name | quote }}, adx.buildkit/role: entry}
+  selector: {durable.buildkit/instance: {{ .Release.Name | quote }}, durable.buildkit/role: entry}
   ports: [{name: http, port: 8080, targetPort: http}]
 {{- if $a.entry.hpa.enabled }}
 {{- $h := $a.entry.hpa }}
