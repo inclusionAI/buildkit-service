@@ -248,8 +248,7 @@
       "privileged": true,
       "command": [
         "--docker_only=true",
-        "--housekeeping_interval=5s",
-        "--containerd-namespace=moby"
+        "--housekeeping_interval=5s"
       ],
       "volumes": [
         "/:/rootfs:ro",

@@ -117,7 +117,17 @@ class Stack:
         endpoint = os.environ.get('DOCKER_HOST') or details['Endpoints']['docker']['Host']
         require(endpoint.startswith('unix://'), 'Use a local Unix Docker endpoint; remote host bind mounts are unsupported')
         require(shutil.disk_usage(self.directory).free > 20*1024**3, 'At least 20 GiB free space required')
-        self.state = {'schema':1,'name':'bks-obs-'+uuid.uuid4().hex[:10], 'endpoint':endpoint,'docker_root':info['DockerRootDir'],'architecture':'linux/amd64','phase':'prepared','containers':{},'followers':{}}
+        self.state = {
+            'schema': 1,
+            'name': 'bks-obs-' + uuid.uuid4().hex[:10],
+            'endpoint': endpoint,
+            'docker_root': info['DockerRootDir'],
+            'docker_storage_driver': info['Driver'],
+            'architecture': 'linux/amd64',
+            'phase': 'prepared',
+            'containers': {},
+            'followers': {},
+        }
         docker_config = self.directory / 'docker'
         docker_config.mkdir(mode=0o700, exist_ok=True)
         plugins = sorted({str(Path(p['Path']).parent) for p in info.get('ClientInfo',{}).get('Plugins',[]) if p.get('Name') in ('buildx','compose')})
@@ -146,6 +156,11 @@ class Stack:
         shutil.copyfile(CONFIG/'worker-entrypoint.sh',target/'worker-entrypoint.sh')
         (target/'buildkitd.toml').write_text('[registry."registry:5000"]\n  http = true\n[worker.oci]\n  gc = true\n  networkMode = "host"\n  gckeepstorage = 1024\n')
         compose=json.loads((CONFIG/'compose.yaml').read_text())
+        # Docker's containerd image store needs the moby namespace for snapshot lookups.
+        # With the classic image store, keep cAdvisor's default namespace so the
+        # generic containerd handler cannot take Docker workers and lose their Compose labels.
+        if self.state.get('docker_storage_driver', 'overlayfs') == 'overlayfs':
+            compose['services']['cadvisor']['command'].append('--containerd-namespace=moby')
         if not Path('/dev/kmsg').exists():
             compose['services']['cadvisor'].pop('devices',None)
         bindings={'worker1':['buildkitd.toml','worker-entrypoint.sh'],'worker2':['buildkitd.toml','worker-entrypoint.sh'],'cache1':['exporter.py'],'cache2':['exporter.py'],'prometheus':['prometheus.yaml','alerts.yaml'],'collector':['collector.yaml'],'tempo':['tempo.yaml'],'loki':['loki.yaml'],'grafana':['datasources.yaml','dashboards.yaml','dashboard.json'],'alertmanager':['alertmanager.yaml']}
@@ -277,6 +292,88 @@ class Stack:
         require(response.get('status')=='success','Prometheus query failed')
         return response['data']['result']
 
+    def wait_for_trace(self, trace_id, *expected, timeout=90):
+        url = self.state['endpoints']['tempo'] + '/api/traces/' + trace_id
+
+        def complete_trace():
+            trace = get_json(url)
+            payload = json.dumps(trace)
+            missing = [item for item in expected if item not in payload]
+            require(not missing, f'Trace {trace_id} is missing {missing}')
+            return trace
+
+        return eventually(complete_trace, timeout=timeout)
+
+    def verify_trace_recovery(self, dockerfile, files):
+        # Exporters can be reconnecting when the Collector's scrape target
+        # comes up. Probe with fresh traces while the clients reconnect.
+        for attempt in range(3):
+            trace_id = uuid.uuid4().hex
+            build = self.terminal(self.submit(dockerfile, files, trace_id=trace_id))
+            require(build.get('trace_id') == trace_id, 'Recovered build lost its caller trace context')
+            try:
+                self.wait_for_trace(trace_id, 'buildctl-daemon', 'buildkit-worker', 'buildkit.solve', timeout=30)
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+            else:
+                return trace_id
+
+    def verify_batch_build(self, directory):
+        batch_tag = uuid.uuid4().hex
+        target = 'registry:5000/batch-validation:' + batch_tag
+        source = directory / 'input'
+        context = source / 'image'
+        context.mkdir(parents=True)
+        (context / 'Dockerfile').write_text('FROM scratch\nCOPY marker.txt /marker.txt\n')
+        (context / 'marker.txt').write_text('batch-' + batch_tag)
+        (context / 'metadata.json').write_text(json.dumps({'target': target}))
+        output = directory / 'output'
+        output.mkdir()
+
+        project = self.state['name']
+        network = project + '_default'
+        network_info = json.loads(self.docker('network', 'inspect', network))[0]
+        require(network_info['Labels'].get(LABEL) == project, 'Batch network ownership mismatch')
+        label = 'batch-' + batch_tag
+        image = self.state['service_image_id']
+        self.docker(
+            'run', '--rm', '--name', project + '-batch-' + batch_tag[:8],
+            '--label', 'buildkit.observability.owner=' + project, '--network', network,
+            '--volume', str(source) + ':/input:ro', '--volume', str(output) + ':/output',
+            '--env', 'OTEL_SERVICE_NAME=buildctl-batch', '--env', 'OTEL_TRACES_EXPORTER=otlp',
+            '--env', 'OTEL_METRICS_EXPORTER=none', '--env', 'OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317',
+            '--env', 'OTEL_BSP_SCHEDULE_DELAY=100',
+            '--entrypoint', 'buildctl-batch', image, 'build', '--image-dirs', '/input',
+            '--addrs', 'tcp://worker1:9094', '--result', '/output/result',
+            '--logs', '/output/failures.jsonl', '--concurrency', '1', '--oci', '--timeout', '30', '--verbose',
+            timeout=90, label=label,
+        )
+        event_lines = (self.directory / (label + '.stderr.log')).read_text().splitlines()
+        events = [json.loads(line) for line in event_lines if line.startswith('{')]
+        batch_event = next((event for event in events if event.get('msg') == 'batch_build_finished'), {})
+        require(batch_event.get('trace_id'), 'Batch did not report its build trace ID')
+        with (self.directory / 'logs/batch.jsonl').open('a') as log:
+            log.write('\n'.join(json.dumps(event) for event in events) + '\n')
+
+        require((output / 'result').is_file(), 'Batch did not persist an LMDB result')
+        self.docker(
+            'run', '--rm', '--label', 'buildkit.observability.owner=' + project,
+            '--network', 'none', '--volume', str(output) + ':/output',
+            '--entrypoint', 'buildctl-batch', image, 'export',
+            '--from-result', '/output/result', '--result', '/output/result.jsonl', '--oci',
+            timeout=30, label='batch-export-' + batch_tag,
+        )
+        entries = [json.loads(line) for line in (output / 'result.jsonl').read_text().splitlines()]
+        require(len(entries) == 1 and entries[0]['target'] == target and entries[0]['success'],
+                'Batch LMDB did not retain the successful target')
+        manifest = get_json(
+            self.state['endpoints']['registry'] + '/v2/batch-validation/manifests/' + batch_tag,
+            headers={'Accept': 'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json'},
+        )
+        require(manifest.get('schemaVersion') == 2, 'Batch did not push a real manifest')
+        return batch_event['trace_id']
+
     def resolved_workers(self):
         workers={}
         for name in ('worker1','worker2'):
@@ -341,53 +438,26 @@ class Stack:
             eventually(lambda:self.query('buildkit_builds_steps_total'))
             eventually(lambda:self.query('histogram_count(buildkit_build_duration_seconds) >= 1'))
             passed('native-BuildKit-completion-and-step-metrics')
-            # Exercise the static CGO/LMDB batch binary in a separate owned client.
-            batch_root=test_directory/'batch-input';context=batch_root/'image';context.mkdir(parents=True)
-            batch_tag=uuid.uuid4().hex
-            (context/'Dockerfile').write_text('FROM scratch\nCOPY marker.txt /marker.txt\n')
-            (context/'marker.txt').write_text('batch-'+batch_tag)
-            (context/'metadata.json').write_text(json.dumps({'target':'registry:5000/batch-validation:'+batch_tag}))
-            output=test_directory/'batch-output';output.mkdir()
-            network=self.state['name']+'_default'
-            network_info=json.loads(self.docker('network','inspect',network))[0]
-            require(network_info['Labels'].get(LABEL)==self.state['name'],'Batch network ownership mismatch')
-            self.docker('run','--rm','--name',self.state['name']+'-batch-'+batch_tag[:8],'--label','buildkit.observability.owner='+self.state['name'],'--network',network,
-                        '--volume',str(batch_root)+':/input:ro','--volume',str(output)+':/output',
-                        '--env','OTEL_SERVICE_NAME=buildctl-batch','--env','OTEL_TRACES_EXPORTER=otlp','--env','OTEL_METRICS_EXPORTER=none','--env','OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317','--env','OTEL_BSP_SCHEDULE_DELAY=100',
-                        '--entrypoint','buildctl-batch',self.state['service_image_id'],'build','--image-dirs','/input','--addrs','tcp://worker1:9094','--result','/output/result','--logs','/output/failures.jsonl','--concurrency','1','--oci','--timeout','30',timeout=90,label='batch-'+batch_tag)
-            event_lines=(self.directory/('batch-'+batch_tag+'.stderr.log')).read_text().splitlines()
-            events=[json.loads(line) for line in event_lines if line.startswith('{')]
-            batch_event=next(x for x in events if x.get('msg')=='batch_build_finished')
-            batch_trace=batch_event['trace_id']
-            (self.directory/'logs/batch.jsonl').write_text('\n'.join(json.dumps(x) for x in events)+'\n')
-            require((output/'result').is_file(),'Batch did not persist an LMDB result')
-            self.docker('run','--rm','--label','buildkit.observability.owner='+self.state['name'],
-                        '--network','none','--volume',str(output)+':/output',
-                        '--entrypoint','buildctl-batch',self.state['service_image_id'],'export','--from-result','/output/result','--result','/output/result.jsonl','--oci',timeout=30,label='batch-export-'+batch_tag)
-            entries=[json.loads(line) for line in (output/'result.jsonl').read_text().splitlines()]
-            require(len(entries)==1 and entries[0]['target']=='registry:5000/batch-validation:'+batch_tag and entries[0]['success'],'Batch LMDB did not retain the successful target')
-            get_json(self.state['endpoints']['registry']+'/v2/batch-validation/manifests/'+batch_tag,headers={'Accept':'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json'})
-            def batch_trace_complete():
-                data=get_json(self.state['endpoints']['tempo']+'/api/traces/'+batch_trace)
-                text=json.dumps(data)
-                return 'batch.build' in text and 'buildkit-worker1' in text
-            eventually(batch_trace_complete)
+            batch_trace = self.verify_batch_build(test_directory / 'batch')
+            self.wait_for_trace(batch_trace, 'batch.build', 'buildkit-worker1')
             passed('batch-CLI-LMDB-OCI-push-and-native-trace',{'trace_id':batch_trace})
 
-            def trace_complete():
-                data=get_json(self.state['endpoints']['tempo']+'/api/traces/'+trace_id)
-                text=json.dumps(data)
-                return data if 'buildctl-daemon' in text and 'buildkit-worker' in text and 'buildkit.solve' in text else None
-            trace=eventually(trace_complete)
+            trace = self.wait_for_trace(trace_id, 'buildctl-daemon', 'buildkit-worker', 'buildkit.solve')
             (test_directory/'trace.json').write_text(json.dumps(trace,indent=2)+'\n')
             passed('caller-to-async-task-to-native-worker-trace')
             failed=self.terminal(self.submit('FROM registry:5000/fixture:alpine\nRUN echo OBSERVABILITY_EXPECTED_FAILURE >&2; exit 17\n'),expected='failed')
             require('exit code: 17' in failed.get('error',''),'RUN did not execute the expected failing command')
             eventually(lambda:self.query('buildctl_daemon_builds_failed_total >= 1'))
             passed('real-build-failure-observed',{'build_id':failed['id']})
-            memory_query='sum(container_memory_working_set_bytes{container_label_com_docker_compose_service=~"worker1|worker2"})'
-            baseline_series=eventually(lambda:self.query(memory_query))
-            baseline_memory=float(baseline_series[0]['value'][1])
+            worker_label = 'container_label_com_docker_compose_service'
+            worker_memory = 'container_memory_working_set_bytes{' + worker_label + '=~"worker1|worker2"}'
+            def worker_memory_samples():
+                samples = self.query(worker_memory)
+                workers = {sample['metric'][worker_label] for sample in samples}
+                require(workers == {'worker1', 'worker2'}, f'cAdvisor memory metrics seen for workers {sorted(workers)}')
+                return samples
+            baseline_memory = sum(float(sample['value'][1]) for sample in eventually(worker_memory_samples))
+            memory_query = 'sum(' + worker_memory + ')'
             slow=self.submit('FROM registry:5000/fixture:alpine\nRUN dd if=/dev/zero of=/dev/shm/observability bs=1M count=32 && sleep 12\n',no_cache='true')
             eventually(lambda:self.api('/v1/builds/'+slow['id'])['status']=='running')
             eventually(lambda:self.query('sum(buildkit_worker_builds_active) >= 1'))
@@ -439,21 +509,26 @@ class Stack:
                 during_outage=self.terminal(self.submit('FROM scratch\nLABEL collector="'+uuid.uuid4().hex+'"\n'))
                 require(time.monotonic()-began<30,'Collector outage blocked the build')
                 passed('collector-outage-does-not-block-real-build',{'build_id':during_outage['id']})
+                began = time.monotonic()
+                batch_trace = self.verify_batch_build(test_directory / 'batch-during-collector-outage')
+                require(time.monotonic() - began < 30, 'Collector outage blocked the batch build')
+                passed('collector-outage-does-not-block-batch-build', {'trace_id': batch_trace})
             finally:
                 self.compose('start','collector',timeout=30,label='restore-collector')
                 self.state['endpoints']['collector']=self.endpoint('collector',13133)
                 self.save()
             eventually(lambda:self.query('up{job="otel-collector"} == 1'))
-            def outage_trace_recovered():
-                text=json.dumps(get_json(self.state['endpoints']['tempo']+'/api/traces/'+during_outage['trace_id']))
-                return 'buildctl-daemon' in text and 'buildkit-worker' in text
-            eventually(outage_trace_recovered)
+            # Span export has a bounded queue and retry deadline. A fresh
+            # build verifies recovery independently of any samples dropped during the outage.
+            recovered_trace_id = self.verify_trace_recovery(source, {'marker.txt': marker})
+            passed('trace-export-resumes-after-collector-recovery', {'trace_id': recovered_trace_id})
+
             def outage_logs_recovered():
                 query=urllib.parse.urlencode({'query':'{service_name="buildctl-daemon"} |= "'+during_outage['id']+'"','start':str(int((started-60)*1e9)),'limit':'100'})
                 text=json.dumps(get_json(self.state['endpoints']['loki']+'/loki/api/v1/query_range?'+query))
                 return during_outage['trace_id'] in text and 'build_finished' in text
             eventually(outage_logs_recovered)
-            passed('buffered-traces-and-logs-arrive-after-collector-recovery')
+            passed('file-logs-catch-up-after-collector-recovery')
             selector='{service_name="buildctl-daemon"} |= "'+success['id']+'"'
             def correlated_logs():
                 query=urllib.parse.urlencode({'query':selector,'start':str(int((started-60)*1e9)),'limit':'100'})

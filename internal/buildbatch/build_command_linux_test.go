@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestBuildctlLifecycleHelperProcess(t *testing.T) {
@@ -24,6 +26,12 @@ func TestBuildctlLifecycleHelperProcess(t *testing.T) {
 	switch os.Getenv("BUILDCTL_BATCH_HELPER_BEHAVIOR") {
 	case "success":
 		fmt.Fprintln(os.Stdout, "build succeeded")
+	case "delegated-trace":
+		expectedTrace := "00-" + os.Getenv("BUILDCTL_BATCH_HELPER_TRACE_ID") + "-"
+		if os.Getenv("OTEL_TRACES_EXPORTER") != "none" || !strings.HasPrefix(os.Getenv("TRACEPARENT"), expectedTrace) {
+			fmt.Fprintln(os.Stderr, "buildctl must delegate trace export with the batch trace context")
+			os.Exit(7)
+		}
 	case "fail":
 		fmt.Fprintln(os.Stderr, "ordinary build failure")
 		os.Exit(7)
@@ -317,6 +325,23 @@ func TestExecuteBuildFailureCooldownClassification(t *testing.T) {
 				t.Fatalf("cooldown = %v, want %v", got, test.wantCooldown)
 			}
 		})
+	}
+}
+
+func TestExecuteBuildDelegatesNativeTraceExport(t *testing.T) {
+	installBuildctlLifecycleHelper(t, "delegated-trace")
+	t.Setenv("OTEL_TRACES_EXPORTER", "otlp")
+	traceID := trace.TraceID{1}
+	t.Setenv("BUILDCTL_BATCH_HELPER_TRACE_ID", traceID.String())
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	}))
+	addr := &buildkitAddr{addr: "tcp://127.0.0.1:9094"}
+	entry := executeBuild(ctx, buildSpec{target: "example.com/team/image:test", oci: true}, addr, options{})
+	if !entry.Success {
+		t.Fatalf("buildctl failed with delegated tracing: %s\n%s", entry.Reason, entry.Logs)
 	}
 }
 
