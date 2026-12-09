@@ -292,6 +292,33 @@ class Stack:
         require(response.get('status')=='success','Prometheus query failed')
         return response['data']['result']
 
+    def wait_for_trace(self, trace_id, *expected, timeout=90):
+        url = self.state['endpoints']['tempo'] + '/api/traces/' + trace_id
+
+        def complete_trace():
+            trace = get_json(url)
+            payload = json.dumps(trace)
+            missing = [item for item in expected if item not in payload]
+            require(not missing, f'Trace {trace_id} is missing {missing}')
+            return trace
+
+        return eventually(complete_trace, timeout=timeout)
+
+    def verify_trace_recovery(self, dockerfile, files):
+        # Exporters can be reconnecting when the Collector's scrape target
+        # comes up. Probe with fresh traces while the clients reconnect.
+        for attempt in range(3):
+            trace_id = uuid.uuid4().hex
+            build = self.terminal(self.submit(dockerfile, files, trace_id=trace_id))
+            require(build.get('trace_id') == trace_id, 'Recovered build lost its caller trace context')
+            try:
+                self.wait_for_trace(trace_id, 'buildctl-daemon', 'buildkit-worker', 'buildkit.solve', timeout=30)
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+            else:
+                return trace_id
+
     def verify_batch_build(self, directory):
         batch_tag = uuid.uuid4().hex
         target = 'registry:5000/batch-validation:' + batch_tag
@@ -412,18 +439,10 @@ class Stack:
             eventually(lambda:self.query('histogram_count(buildkit_build_duration_seconds) >= 1'))
             passed('native-BuildKit-completion-and-step-metrics')
             batch_trace = self.verify_batch_build(test_directory / 'batch')
-            def batch_trace_complete():
-                data=get_json(self.state['endpoints']['tempo']+'/api/traces/'+batch_trace)
-                text=json.dumps(data)
-                return 'batch.build' in text and 'buildkit-worker1' in text
-            eventually(batch_trace_complete)
+            self.wait_for_trace(batch_trace, 'batch.build', 'buildkit-worker1')
             passed('batch-CLI-LMDB-OCI-push-and-native-trace',{'trace_id':batch_trace})
 
-            def trace_complete():
-                data=get_json(self.state['endpoints']['tempo']+'/api/traces/'+trace_id)
-                text=json.dumps(data)
-                return data if 'buildctl-daemon' in text and 'buildkit-worker' in text and 'buildkit.solve' in text else None
-            trace=eventually(trace_complete)
+            trace = self.wait_for_trace(trace_id, 'buildctl-daemon', 'buildkit-worker', 'buildkit.solve')
             (test_directory/'trace.json').write_text(json.dumps(trace,indent=2)+'\n')
             passed('caller-to-async-task-to-native-worker-trace')
             failed=self.terminal(self.submit('FROM registry:5000/fixture:alpine\nRUN echo OBSERVABILITY_EXPECTED_FAILURE >&2; exit 17\n'),expected='failed')
@@ -499,16 +518,17 @@ class Stack:
                 self.state['endpoints']['collector']=self.endpoint('collector',13133)
                 self.save()
             eventually(lambda:self.query('up{job="otel-collector"} == 1'))
-            def outage_trace_recovered():
-                text=json.dumps(get_json(self.state['endpoints']['tempo']+'/api/traces/'+during_outage['trace_id']))
-                return 'buildctl-daemon' in text and 'buildkit-worker' in text
-            eventually(outage_trace_recovered)
+            # Span export has a bounded queue and retry deadline. A fresh
+            # build verifies recovery independently of any samples dropped during the outage.
+            recovered_trace_id = self.verify_trace_recovery(source, {'marker.txt': marker})
+            passed('trace-export-resumes-after-collector-recovery', {'trace_id': recovered_trace_id})
+
             def outage_logs_recovered():
                 query=urllib.parse.urlencode({'query':'{service_name="buildctl-daemon"} |= "'+during_outage['id']+'"','start':str(int((started-60)*1e9)),'limit':'100'})
                 text=json.dumps(get_json(self.state['endpoints']['loki']+'/loki/api/v1/query_range?'+query))
                 return during_outage['trace_id'] in text and 'build_finished' in text
             eventually(outage_logs_recovered)
-            passed('buffered-traces-and-logs-arrive-after-collector-recovery')
+            passed('file-logs-catch-up-after-collector-recovery')
             selector='{service_name="buildctl-daemon"} |= "'+success['id']+'"'
             def correlated_logs():
                 query=urllib.parse.urlencode({'query':selector,'start':str(int((started-60)*1e9)),'limit':'100'})

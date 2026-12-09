@@ -68,6 +68,25 @@ class RunnerTests(unittest.TestCase):
                         compose.assert_not_called()
             finally:stack.lock.close()
 
+    def test_trace_recovery_probes_with_new_trace_ids(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'OBS_RUN_DIR': directory}):
+            stack = module.Stack()
+            try:
+                def submit(_dockerfile, _files, *, trace_id):
+                    return {'trace_id': trace_id}
+
+                with (
+                    patch.object(stack, 'submit', side_effect=submit),
+                    patch.object(stack, 'terminal', side_effect=lambda build: build),
+                    patch.object(stack, 'wait_for_trace', side_effect=[RuntimeError('Export still reconnecting'), {}]) as wait,
+                ):
+                    recovered = stack.verify_trace_recovery('FROM scratch\n', {})
+                first, second = [call.args[0] for call in wait.call_args_list]
+                self.assertNotEqual(first, second)
+                self.assertEqual(recovered, second)
+            finally:
+                stack.lock.close()
+
     def test_worker_pool_waits_for_both_ip_addresses(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,{'OBS_RUN_DIR':directory}):
             stack=module.Stack()
