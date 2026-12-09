@@ -161,20 +161,39 @@ func (s *buildServer) durableRoutes(v1 *echo.Group) {
 	v1.DELETE("/builds/:id", s.durableCancel)
 	v1.POST("/builds/:id/cancel", s.durableCancel)
 }
-func (s *buildServer) durableReady(c echo.Context) error {
-	ctx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
-	defer cancel()
+
+// intakeAdmission classifies why the entry must reject new submissions right
+// now. The v1 response stays the generic 503 "daemon intake unavailable"; the
+// distinguishing signal is the admission header, and draining-state errors are
+// logged instead of being dropped by the boolean fold.
+func (s *buildServer) intakeAdmission() (bool, string) {
 	draining, err := s.draining()
-	if err != nil || draining || len(s.durable.slots) == cap(s.durable.slots) {
+	switch {
+	case err != nil:
+		durableDiagnosticf("durable intake draining check: %v\n", err)
+		return true, "intake-state-error"
+	case draining:
+		return true, "draining"
+	case len(s.durable.slots) == cap(s.durable.slots):
+		return true, "upload-slots"
+	}
+	return false, ""
+}
+
+func (s *buildServer) durableReady(c echo.Context) error {
+	if blocked, reason := s.intakeAdmission(); blocked {
+		c.Response().Header().Set("X-Buildkit-Admission", reason)
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
-	if err = s.durable.admission.Store.HTTPIntakeReady(ctx, s.cfg.DurableMinSync); err != nil {
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
+	defer cancel()
+	if err := s.durable.admission.Store.HTTPIntakeReady(ctx, s.cfg.DurableMinSync); err != nil {
 		return durableHTTPError(c, err)
 	}
-	if err = s.durable.admission.Store.QueueReady(ctx, s.cfg.DurableMaxQueuedBuilds, s.cfg.DurableMaxQueuedBytes); err != nil {
+	if err := s.durable.admission.Store.QueueReady(ctx, s.cfg.DurableMaxQueuedBuilds, s.cfg.DurableMaxQueuedBytes); err != nil {
 		return durableHTTPError(c, err)
 	}
-	if err = s.durable.files.Ready(ctx); err != nil {
+	if err := s.durable.files.Ready(ctx); err != nil {
 		return durableHTTPError(c, err)
 	}
 	return c.JSON(200, map[string]string{"status": "ready"})
@@ -282,12 +301,14 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 	d := s.durable
 	s.submitting.Add(1)
 	defer s.submitting.Add(-1)
-	if draining, err := s.draining(); err != nil || draining {
+	if blocked, reason := s.intakeAdmission(); blocked {
+		c.Response().Header().Set("X-Buildkit-Admission", reason)
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
 	select {
 	case d.slots <- struct{}{}:
 	default:
+		c.Response().Header().Set("X-Buildkit-Admission", "upload-slots")
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
 	held := true

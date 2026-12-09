@@ -76,6 +76,7 @@ spec:
             - "--executor-pool={{ $a.pool }}"
             - "--executor-concurrency={{ $cfg.concurrency }}"
             - "--executor-lease-ttl=90s"
+            - "--executor-drain-timeout=100s"
             - "--input-budget-bytes={{ $cfg.inputBudgetBytes | int64 }}"
             - "--executor-export-concurrency={{ $cfg.concurrency }}"
             - "--executor-publication-concurrency=32"

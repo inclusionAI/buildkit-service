@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"github.com/labstack/echo/v4"
 	"io"
 	"mime/multipart"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/labstack/echo/v4"
 
 	"github.com/inclusionAI/buildkit-service/internal/testcompat"
 )
@@ -205,5 +208,41 @@ func TestDurableRejectedMultipartKeepsNextRequestUsable(t *testing.T) {
 		if resp.StatusCode != 202 {
 			t.Fatalf("next request status = %d", resp.StatusCode)
 		}
+	}
+}
+
+func TestIntakeAdmissionReasons(t *testing.T) {
+	base := t.TempDir()
+
+	free := &buildServer{cfg: Config{WorkDir: base}, durable: &durableEntry{slots: make(chan struct{}, 1)}}
+	if blocked, reason := free.intakeAdmission(); blocked || reason != "" {
+		t.Fatalf("open entry: blocked=%t reason=%q", blocked, reason)
+	}
+
+	drainingDir := filepath.Join(base, "drained")
+	if err := os.Mkdir(drainingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(drainingDir, ".draining"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	draining := &buildServer{cfg: Config{WorkDir: drainingDir}, durable: &durableEntry{slots: make(chan struct{}, 1)}}
+	if blocked, reason := draining.intakeAdmission(); !blocked || reason != "draining" {
+		t.Fatalf("draining entry: blocked=%t reason=%q", blocked, reason)
+	}
+
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	full := &buildServer{cfg: Config{WorkDir: base}, durable: &durableEntry{slots: slots}}
+	if blocked, reason := full.intakeAdmission(); !blocked || reason != "upload-slots" {
+		t.Fatalf("slots full: blocked=%t reason=%q", blocked, reason)
+	}
+
+	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := &buildServer{cfg: Config{WorkDir: filepath.Join(base, "file", ".draining")}, durable: &durableEntry{slots: make(chan struct{}, 1)}}
+	if blocked, reason := unreadable.intakeAdmission(); !blocked || reason != "intake-state-error" {
+		t.Fatalf("state error: blocked=%t reason=%q", blocked, reason)
 	}
 }
