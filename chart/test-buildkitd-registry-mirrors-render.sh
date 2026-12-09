@@ -68,11 +68,11 @@ helm template package-mirror "$chart_dir" "${quickstart[@]}" "${split_args[@]}" 
   --namespace "$mirror_namespace" --set buildkit.enabled=false \
   --set buildkitdConfig.usePackageMirrorRegistries=false > "$tmp_dir/split-mirror.yaml"
 assert_absent 'buildkitd.toml:' "$tmp_dir/split-mirror.yaml"
-awk -v service="  name: $mirror_service" -v namespace="  namespace: $mirror_namespace" '
+awk -v expected_name="  name: $mirror_service" -v expected_namespace="  namespace: $mirror_namespace" '
   /^---$/ { is_service = found_name = found_namespace = 0 }
   $0 == "kind: Service" { is_service = 1 }
-  $0 == service { found_name = 1 }
-  $0 == namespace { found_namespace = 1 }
+  $0 == expected_name { found_name = 1 }
+  $0 == expected_namespace { found_namespace = 1 }
   is_service && found_name && found_namespace { found = 1; exit }
   END { exit !found }
 ' "$tmp_dir/split-mirror.yaml" || fail "expected Service $mirror_service in namespace $mirror_namespace"
