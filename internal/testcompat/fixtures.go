@@ -8,7 +8,7 @@ import (
 	"net/http"
 )
 
-// ZipBytes 构造一个只含给定文件的 source zip（根目录直含 Dockerfile 的形态）。
+// ZipBytes builds a source zip containing just the given file (the layout with the Dockerfile at the archive root).
 func ZipBytes(files map[string]string) []byte {
 	var buf bytes.Buffer
 	writer := zip.NewWriter(&buf)
@@ -27,7 +27,7 @@ func ZipBytes(files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-// MetadataZip 返回带 metadata.json 目标镜像的 context。
+// MetadataZip returns a context whose metadata.json designates the target image.
 func MetadataZip(target string) []byte {
 	metadata, err := json.Marshal(map[string]string{"target": target})
 	if err != nil {
@@ -39,8 +39,8 @@ func MetadataZip(target string) []byte {
 	})
 }
 
-// CreateBuildRequest 组装 POST /v1/builds 的 multipart 请求。zipBytes 为 nil 时省略文件 part，
-// headers 为每个请求附加的自定义头（Content-Type 由 multipart writer 生成）。
+// CreateBuildRequest assembles the POST /v1/builds multipart request. A nil zipBytes omits the file part, and
+// headers appends per-request custom headers (the multipart writer generates Content-Type).
 func CreateBuildRequest(zipBytes []byte, fields map[string]string, headers map[string]string) (string, []byte, map[string]string) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -68,7 +68,7 @@ func CreateBuildRequest(zipBytes []byte, fields map[string]string, headers map[s
 	return http.MethodPost, body.Bytes(), allHeaders
 }
 
-// CreateBuild 提交构建并返回响应与 body，参数见 CreateBuildRequest。
+// CreateBuild submits the build and returns the response and body; parameters are described in CreateBuildRequest.
 func CreateBuild(client *Client, zipBytes []byte, fields map[string]string) (*http.Response, []byte, string) {
 	method, body, headers := CreateBuildRequest(zipBytes, fields, nil)
 	return Do(client, method, "/v1/builds", bytes.NewReader(body), headers)

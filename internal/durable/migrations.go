@@ -1,5 +1,5 @@
-// Package durable 实现持久化构建的接单存储：PostgreSQL 任务表与
-// 按实例分片的文件服务。T02 交付范围见 buildctl-daemon-durable-execution-todo.md。
+// Package durable implements the intake storage for durable builds: PostgreSQL task tables and a
+// per-instance sharded file service. Scope lives in docs/distributed-daemon.md.
 package durable
 
 import (
@@ -65,7 +65,7 @@ var migrationFiles = []struct {
 	{12, migration012},
 }
 
-// Migrate 在连接上按版本号执行未应用的迁移；重复调用安全。
+// Migrate applies unapplied migrations on the connection in version order; repeat calls are safe.
 func Migrate(ctx context.Context, conn *pgx.Conn) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		// Serialize first startup of independent replicas, including the first DDL.

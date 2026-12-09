@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// testDSN 返回集成测试数据库连接串；未设置时跳过整个 store 门类。
+// testDSN returns the integration test database DSN; without one the whole store suite is skipped.
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("DURABLE_TEST_DATABASE")
@@ -208,8 +208,8 @@ func TestCommitUploadHappyPath(t *testing.T) {
 	}
 }
 
-// 窗口一：上传中断——预留存在、文件从未写成甚至根本没开始写。
-// 巡检回收后行清空，且迟到的事务提交只会拿到 ErrUploadGone。
+// Window one: interrupted upload — the reservation exists while the file was never written, maybe never started.
+// After reaping the rows are gone and a late transaction commit only obtains ErrUploadGone.
 func TestWindowUploadInterrupted(t *testing.T) {
 	store := openTestStore(t, testDSN(t))
 	fleet := mustFleet(t, mustShard(t, "store-a", t.TempDir()))
@@ -223,7 +223,7 @@ func TestWindowUploadInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 文件一直没写进来；直接把预留置过期（等效等待窗口结束）。
+	// The file never arrived; expire the reservation directly (equivalent to waiting out the window).
 	if _, err := store.pool.Exec(context.Background(),
 		`UPDATE uploads SET expires_at = now() - interval '1 second' WHERE build_id = $1`, id); err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestWindowUploadInterrupted(t *testing.T) {
 	if !hit {
 		t.Fatalf("expired staging upload not claimed for reaping")
 	}
-	// 上传中断窗口允许文件缺失：
+	// An interrupted-upload window allows a missing file:
 	if err := fleet.Delete(FileRef{StoreID: item.FileStoreID, Key: item.ObjectKey}); err != nil {
 		t.Fatalf("delete missing file must be tolerated: %v", err)
 	}
@@ -260,8 +260,8 @@ func TestWindowUploadInterrupted(t *testing.T) {
 	}
 }
 
-// 窗口二：文件写成、事务没提交（进程在写 blob 后崩溃）。
-// 巡检取走清理权：孤儿对象被删、行被清、不产生任何已受理任务。
+// Window two: the file was written but the transaction never committed (the process crashed after writing the blob).
+// The reaper wins the cleanup claim: the orphan object is deleted, rows are cleared, and no admitted task ever appears.
 func TestWindowFileWrittenThenCommitInterrupted(t *testing.T) {
 	store := openTestStore(t, testDSN(t))
 	fleet := mustFleet(t, mustShard(t, "store-a", t.TempDir()))
@@ -320,8 +320,8 @@ func TestWindowFileWrittenThenCommitInterrupted(t *testing.T) {
 	}
 }
 
-// 窗口三：事务提交成功后实例退出（等效进程重启）。
-// 按原 ID 必须可查，输入对象必须可恢复读取。
+// Window three: the instance exits after a successful transaction commit (equivalent to a process restart).
+// The original ID must remain queryable and the input object must be recoverable.
 func TestWindowCommitThenRestart(t *testing.T) {
 	dsn := testDSN(t)
 	store := openTestStore(t, dsn)

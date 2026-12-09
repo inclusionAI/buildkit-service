@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Client 指向任意 v1 入口。Token 为 nil 时不携带鉴权头（用于 401 用例）。
+// Client points at any v1 entry. A nil token omits the auth header (for 401 cases).
 type Client struct {
 	BaseURL string
 	Token   *string
@@ -44,7 +44,7 @@ func Do(client *Client, method, path string, body io.Reader, headers map[string]
 	return resp, data, ""
 }
 
-// DecodeJSON 把响应解析为 map；解析失败返回断言消息。
+// DecodeJSON parses the response into a map; a parse failure returns the assertion message.
 func DecodeJSON(body []byte) (map[string]any, string) {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {

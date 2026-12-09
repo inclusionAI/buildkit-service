@@ -11,13 +11,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ErrUploadGone 表示提交时预留已被回收或已过期：文件即使写成也必须按孤儿处理。
+// ErrUploadGone reports the reservation was reclaimed or expired by commit time: even a fully written file must be treated as an orphan.
 var ErrUploadGone = errors.New("upload reservation expired or reaped")
 
-// ErrNotFound 表示任务 ID 不存在或已超出保留期。
+// ErrNotFound reports an unknown build ID or one already past the retention window.
 var ErrNotFound = errors.New("build not found")
 
-// UploadReservation 是接单预留：202 前的窗口元数据。
+// UploadReservation is an intake reservation: the window metadata ahead of the 202 response.
 type UploadReservation struct {
 	MaxQueuedBuilds int64
 	MaxQueuedBytes  int64
@@ -32,8 +32,9 @@ type UploadReservation struct {
 	ExpiresIn       time.Duration
 }
 
-// UploadCommit 是上传完成后的落库内容；BuildID 与预留一致，实际字节数与摘要
-// 来自文件服务的确认。参数在接单时冻结，此后不随配置变化改写。
+// UploadCommit is what a finished upload commits to the database; BuildID matches the reservation and the
+// actual byte count and digest come from the file service's confirmation. Parameters freeze at intake time
+// and are not rewritten by later configuration changes.
 type UploadCommit struct {
 	SyncWaitToken   string
 	SyncWaitTTL     time.Duration
@@ -53,7 +54,7 @@ type UploadCommit struct {
 	Deadline        time.Duration
 }
 
-// BuildRecord 是 builds 表的一行。
+// BuildRecord is one row of the builds table.
 type BuildRecord struct {
 	WorkerAddr      string
 	NodeIP          string
@@ -78,21 +79,22 @@ type BuildRecord struct {
 	Error           string
 }
 
-// ReapedUpload 是回收器取得清理权后的待清理项：先删文件，再 AckReapedUploads。
+// ReapedUpload is the pending work after the reaper wins the cleanup claim: delete the file first, then AckReapedUploads.
 type ReapedUpload struct {
 	BuildID     string
 	FileStoreID string
 	ObjectKey   string
 }
 
-// Store 封装 PostgreSQL 连接池与迁移。全部状态变更使用短事务。
+// Store wraps the PostgreSQL connection pool and migrations. All state changes use short transactions.
 type Store struct {
 	publish bool
 	pool    *pgxpool.Pool
 }
 
-// Open 建立 PostgreSQL 连接池并前向迁移到最新 schema。maxConns>0 时显式限制
-// 单进程连接数；0 表示沿用 pgxpool 默认（按宿主机核数增长，容易压垮共享实例）。
+// Open establishes the PostgreSQL connection pool and migrates forward to the latest schema. maxConns>0
+// caps per-process connections explicitly; 0 keeps the pgxpool default, which scales with the host core
+// count and can swamp a shared instance.
 func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -128,15 +130,15 @@ func (s *Store) OpenLogStore(ctx context.Context, maxConns int32) (*Store, error
 	return &Store{pool: pool}, nil
 }
 
-// Close 关闭连接池。
+// Close closes the connection pool.
 func (s *Store) Close() {
 	if s.pool != nil {
 		s.pool.Close()
 	}
 }
 
-// ReserveUpload 登记一个 staging 预留；重试写同键只允许同内容，
-// 同一 build ID 不可能重复登记（随机 ID 冲突返回错误）。
+// ReserveUpload records a staging reservation; retrying a write under the same key admits identical content only,
+// and one build ID never registers twice (random-ID collisions surface as errors).
 func (s *Store) ReserveUpload(ctx context.Context, r UploadReservation) error {
 	if r.ExpiresIn <= 0 {
 		return errors.New("upload reservation requires a positive expiry")
@@ -164,9 +166,9 @@ func (s *Store) deferReap(ctx context.Context, id string, until time.Time) error
 	return err
 }
 
-// CommitUpload 把 staging 预留固化为 committed 并插入 queued 任务，
-// 是接单事务的确认点。预留已过期或被巡检置为 reaping 时返回 ErrUploadGone，
-// 已写成的对象由回收器按孤儿清理。
+// CommitUpload seals a staging reservation as committed and inserts the queued build — the
+// confirmation point of the intake transaction. An expired reservation, or one the reaper already
+// marked as reaping, returns ErrUploadGone; its written object is cleaned up as an orphan.
 func (s *Store) CommitUpload(ctx context.Context, c UploadCommit) (*BuildRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, admissionDBTimeout)
 	defer cancel()
@@ -239,7 +241,6 @@ func (s *Store) CommitUpload(ctx context.Context, c UploadCommit) (*BuildRecord,
 	return &rec, nil
 }
 
-// GetBuild 按 ID 读任务；未知或已清理的 ID 返回 ErrNotFound。
 const buildColumns = `id, state, entry_scope, file_store_id, object_key,
 	file_bytes, sha256, image, routed_target, mode, image_type, push, deadline_at,
 	created_at, started_at, finished_at, cancel_requested_at, COALESCE(error, ''), options, worker_addr, node_ip`
@@ -253,8 +254,8 @@ func scanBuild(row pgx.Row) (*BuildRecord, error) {
 	return &rec, err
 }
 
-// GetBuild 读取本接入范围内的单个任务；跨 scope 的 ID 一律视为未知，
-// 防止灰度/多租户共库时串环境读写。
+// GetBuild reads one build inside a single intake scope; IDs from other scopes are unknown here,
+// so grey releases sharing one database cannot cross-read, cancel or rewrite each other's builds.
 func (s *Store) GetBuild(ctx context.Context, entryScope, id string) (*BuildRecord, error) {
 	rec, err := scanBuild(s.pool.QueryRow(ctx, selectBuild+" AND entry_scope=$1 AND id = $2", entryScope, id))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -296,8 +297,9 @@ func (s *Store) VisitBuilds(ctx context.Context, scope string, visit func(*Build
 	return rows.Err()
 }
 
-// RequestCancel 排队任务立即置取消终态；运行中任务登记取消意图（T04 由
-// 租约持有者消费）。重复取消读取当前视图；未知 ID 返回 ErrNotFound。
+// RequestCancel cancels a queued build straight to its terminal state and registers the cancel intent on
+// a running build (T04 is consumed by the lease holder). Repeated cancels read the current view; unknown
+// IDs return ErrNotFound.
 func (s *Store) RequestCancel(ctx context.Context, entryScope, id string) (*BuildRecord, error) {
 	rec, err := scanBuild(s.pool.QueryRow(ctx, `UPDATE builds SET `+cancelActiveSet+
 		` WHERE entry_scope=$1 AND id=$2 AND state IN ('queued','running') RETURNING `+buildColumns, entryScope, id))
@@ -310,9 +312,10 @@ func (s *Store) RequestCancel(ctx context.Context, entryScope, id string) (*Buil
 	return rec, nil
 }
 
-// ReapExpiredUploads 竞争性地取得过期 staging 预留的清理权：
-// 先在同一事务内置为 reaping 阻断迟到的 CommitUpload，随后由调用方删除对象文件，
-// 最后 AckReapedUploads 清散行。文件已缺失不阻塞清行（上传中断即可出现）。
+// ReapExpiredUploads competes for the cleanup claim of expired staging reservations:
+// it first marks them as reaping inside one transaction to fence late CommitUpload calls; the caller then
+// deletes the object files; finally AckReapedUploads clears the rows. A missing file never blocks row
+// clearing (interrupted uploads produce exactly that).
 func (s *Store) ReapExpiredUploads(ctx context.Context, limit int) ([]ReapedUpload, error) {
 	if limit <= 0 {
 		limit = 100
@@ -332,7 +335,7 @@ func (s *Store) ReapExpiredUploads(ctx context.Context, limit int) ([]ReapedUplo
 	})
 }
 
-// AckReapedUploads 在对象文件删除后清除 reaping 行；文件状态由调用方负责。
+// AckReapedUploads clears reaping rows once the object files are deleted; the caller owns file state.
 func (s *Store) AckReapedUploads(ctx context.Context, buildIDs []string) error {
 	if len(buildIDs) == 0 {
 		return nil

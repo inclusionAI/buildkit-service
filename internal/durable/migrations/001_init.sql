@@ -1,6 +1,7 @@
--- T02 初始 schema：接单窗口需要的 uploads 与 builds。
--- uploads 只在 staging/committed/reaping 之间流转，committed 行由 builds 的
--- 保留期清理负责，reaper 只处理未提交的预留（含文件已写成但事务未提交的孤儿）。
+-- Initial schema for T02: the uploads and builds tables required by the intake window.
+-- uploads only moves between staging/committed/reaping; committed rows are cleaned by the builds
+-- retention cleanup while the reaper handles uncommitted reservations, including orphans whose
+-- files were written before the transaction failed to commit.
 
 CREATE TABLE IF NOT EXISTS uploads (
     build_id       text PRIMARY KEY,
@@ -20,7 +21,7 @@ CREATE TABLE IF NOT EXISTS uploads (
     CONSTRAINT uploads_state_check CHECK (state IN ('staging', 'committed', 'reaping'))
 );
 
--- 分片文件服务实例内的对象键唯一；同键只允许同内容。
+-- Object keys are unique inside each shard file service instance; a key admits identical content only.
 CREATE UNIQUE INDEX IF NOT EXISTS uploads_store_key_uq ON uploads (file_store_id, object_key);
 CREATE INDEX IF NOT EXISTS uploads_reap_scan ON uploads (state, expires_at);
 

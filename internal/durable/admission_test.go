@@ -47,7 +47,7 @@ func TestAdmissionSubmitQueuesBuild(t *testing.T) {
 	if ref.StoreID != "store-b" || ref.StoreID != rec.FileStoreID || ref.SHA256 != rec.SHA256 {
 		t.Fatalf("file reference drifted from the committed build: %+v", ref)
 	}
-	// 202 原语等价于对外可查询：原 ID 立即可查且输入可恢复读取。
+	// The 202 primitive is equivalent to being externally queryable: the original ID is immediately readable and its input recoverable.
 	got, err := admission.Store.GetBuild(context.Background(), "compat-test", rec.ID)
 	if err != nil {
 		t.Fatalf("get submitted build: %v", err)
@@ -76,15 +76,16 @@ func TestAdmissionSubmitRejectsOversizeDeadline(t *testing.T) {
 		Image:      "registry.example.test/compat/ns:toolarge",
 		Zip:        strings.NewReader("x"),
 		ZipBytes:   1,
-		TimeoutSec: 99999, // 超出 MaxDeadline
+		TimeoutSec: 99999, // beyond MaxDeadline
 	})
 	if err == nil || errors.Is(err, ErrUploadGone) {
 		t.Fatalf("want deadline rejection, got %v", err)
 	}
 }
 
-// Submit 在文件写到一半后事务被打断（时间窗口二），未提交对象必须交给
-// 巡检按键清理，且不留下任何可查询任务；清理不依赖预留时的意向分片。
+// Submit with the transaction interrupted after half the file was written (window two): the uncommitted
+// object must fall to reaper-based key cleanup and leave no queryable task; the cleanup does not depend
+// on the intended shard from the reservation.
 func TestAdmissionReapCleansOrphanKeyAcrossShards(t *testing.T) {
 	admission, local := openAdmission(t)
 	id := newBuildID(t)
@@ -113,7 +114,7 @@ func TestAdmissionReapCleansOrphanKeyAcrossShards(t *testing.T) {
 	if reaped != id {
 		t.Fatalf("reaped %q, want %q", reaped, id)
 	}
-	// 键在任意分片上都必须消失——意向 store id 与真实落点无关。
+	// The key must be gone from every shard — the intended store id says nothing about the real landing spot.
 	for _, shard := range local.Shards() {
 		if removed, err := local.DeleteKey(id); err != nil || removed {
 			t.Fatalf("object survived reaping on %s: removed=%v err=%v", shard.ID(), removed, err)

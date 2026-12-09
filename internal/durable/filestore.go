@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// FileRef 是文件服务里一个对象的身份：引用记录所属实例，读取按引用路由。
+// FileRef identifies an object inside the file service: the reference carries its owning instance, and reads route by it.
 type FileRef struct {
 	StoreID string `json:"store_id"`
 	Key     string `json:"key"`
@@ -25,46 +25,46 @@ type FileRef struct {
 	SHA256  string `json:"sha256"`
 }
 
-// ErrNoShard 表示没有健康且能占住预算的分片可用。
+// ErrNoShard reports that no healthy shard capable of reserving budget is available.
 var ErrNoShard = errors.New("no healthy file store shard with free budget")
 
-// ErrBudgetExhausted 表示读流中途预算补不上：上传流已被消费，不能改派
-// 其他分片接写残流，调用方必须整体重试。
+// ErrBudgetExhausted reports the budget could not be extended mid-stream: the upload stream is already consumed,
+// so a different shard cannot take over the remainder; the caller must retry the whole upload.
 var ErrBudgetExhausted = errors.New("file store budget exhausted mid-upload")
 
-// ErrKeyConflict 表示同键存在不同内容；同键只允许同内容。
+// ErrKeyConflict reports that the same key exists with different content; a key admits identical content only.
 var ErrKeyConflict = errors.New("object key already holds different content")
 
 // ErrUploadActive means current files were removed but the issued write deadline
 // has not yet elapsed. Retain the cleanup record and repeat after expiry.
 var ErrUploadActive = errors.New("object write deadline is still active")
 
-// chunkSize 是流式写放的固定缓冲；任何路径都不物化完整对象。
+// chunkSize is the fixed streaming write buffer; no path materializes a whole object.
 const chunkSize = 64 * 1024
 
-// defaultTranche 是未知长度上传的增量计费粒度。
+// defaultTranche is the incremental billing granularity for uploads of unknown length.
 const defaultTranche = 8 << 20
 
-// Shard 是一个文件服务实例：独占一个目录，拥有自己的字节预算与健康位。
+// Shard is one file service instance: it exclusively owns a directory plus its own byte budget and health bit.
 type Shard struct {
 	id     string
 	dir    string
-	budget int64 // 并发在途字节上限；<=0 表示无限
+	budget int64 // cap of concurrently in-flight bytes; <=0 means unlimited
 
 	volume   volumeBudget
 	inflight atomic.Int64
 	healthy  atomic.Bool
 }
 
-// ShardOption 定制分片行为（测试注入预算、带宽、健康）。
+// ShardOption customizes shard behavior (tests inject budget, bandwidth and health).
 type ShardOption func(*Shard)
 
-// WithShardBudget 设置并发在途字节预算。
+// WithShardBudget sets the concurrent in-flight byte budget.
 func WithShardBudget(bytes int64) ShardOption {
 	return func(s *Shard) { s.budget = bytes }
 }
 
-// NewShard 创建一个分片实例；目录按 objects/ 与 pending/ 初始化。
+// NewShard creates a shard instance; the directory initializes with objects/ and pending/.
 func NewShard(id, dir string, opts ...ShardOption) (*Shard, error) {
 	shard := &Shard{id: id, dir: dir, volume: volumeBudget{stat: freeVolume}}
 	shard.healthy.Store(true)
@@ -88,16 +88,16 @@ func NewShard(id, dir string, opts ...ShardOption) (*Shard, error) {
 	return shard, nil
 }
 
-// ID 返回分片标识。
+// ID returns the shard identifier.
 func (s *Shard) ID() string { return s.id }
 
-// Inflight 返回当前在途字节数。
+// Inflight returns the currently in-flight byte count.
 func (s *Shard) Inflight() int64 { return s.inflight.Load() }
 
-// SetHealthy 切换健康位；不健康的分片不接新上传，已提交文件仍可读。
+// SetHealthy toggles the health bit; an unhealthy shard refuses new uploads while already committed files stay readable.
 func (s *Shard) SetHealthy(ok bool) { s.healthy.Store(ok) }
 
-// Dir 返回实例根目录，供测试观察落盘布局。
+// Dir returns the instance root directory so tests can inspect the on-disk layout.
 func (s *Shard) Dir() string { return s.dir }
 
 func (s *Shard) objectPath(key string) string {
@@ -114,13 +114,14 @@ type shardReservation struct {
 	charged, unallocated, accounted, nextCheck int64
 }
 
-// Fleet 是分片文件服务集合：选片发生在读流之前，文件引用记录所属实例。
-// 单实例饱和、退出或不健康只影响新请求的选片，其余实例照常接单。
+// Fleet is a set of shard file service instances: shard selection happens before reading the stream, and each
+// file reference records its owning instance. One instance saturating, exiting or going unhealthy only
+// affects shard selection of new requests; the remaining instances keep admitting.
 type Fleet struct {
 	shards []*Shard
 }
 
-// NewFleet 按顺序登记分片；至少需要一个实例。
+// NewFleet registers shards in order; at least one instance is required.
 func NewFleet(shards ...*Shard) (*Fleet, error) {
 	if len(shards) == 0 {
 		return nil, errors.New("file store fleet requires at least one shard")
@@ -128,7 +129,7 @@ func NewFleet(shards ...*Shard) (*Fleet, error) {
 	return &Fleet{shards: shards}, nil
 }
 
-// Shards 暴露分片列表，供测试注入状态。
+// Shards exposes the shard list so tests can inject state.
 func (f *Fleet) Shards() []*Shard { return f.shards }
 
 // New uploads include their write deadline in an opaque object key. Reads stay
@@ -233,10 +234,11 @@ func (s *Shard) startWrite(key string) (*os.File, os.FileInfo, error) {
 	return file, nil, err
 }
 
-// Put 流式写入对象并返回带所属实例的引用。选片规则：跳过不健康实例，
-// 取第一个能占住预算的实例；预检预算失败改派下一个实例。一旦开始读流，
-// 任何失败（IO、ctx 取消、中途预算不足）都直接返回，由调用方整体重试。
-// 已知长度一次性占预算，未知长度按 8 MiB 档增量计费。
+// Put streams an object to disk and returns a reference carrying its owning instance. Selection skips
+// unhealthy instances and picks the first one able to hold the budget; a failed pre-flight reroutes to
+// the next instance. Once the stream starts being read, any failure (I/O, ctx cancellation, mid-stream
+// budget shortfall) returns immediately and the caller retries the whole upload.
+// Known lengths reserve the budget once; unknown lengths bill incrementally in 8 MiB tranches.
 func (f *Fleet) Put(ctx context.Context, key string, r io.Reader, expected int64) (FileRef, error) {
 	if !validKey(key) || r == nil || expected < -1 {
 		return FileRef{}, errors.New("invalid object upload")
@@ -248,7 +250,7 @@ func (f *Fleet) Put(ctx context.Context, key string, r io.Reader, expected int64
 		}
 		res, ok := shard.tryReserve(expected)
 		if !ok {
-			// 预检失败发生在读流之前，流未消费，可继续尝试其他实例。
+			// A pre-flight failure happens before the stream is consumed, so further instances may be tried.
 			lastErr = ErrNoShard
 			continue
 		}
@@ -257,7 +259,7 @@ func (f *Fleet) Put(ctx context.Context, key string, r io.Reader, expected int64
 	return FileRef{}, lastErr
 }
 
-// tryReserve 预检并占住第一档预算；未知长度按 defaultTranche 起档。
+// tryReserve pre-flights and reserves the first tranche; unknown lengths start at defaultTranche.
 func (s *Shard) tryReserve(expected int64) (*shardReservation, bool) {
 	tranche := expected
 	if tranche < 0 {
@@ -270,8 +272,8 @@ func (s *Shard) tryReserve(expected int64) (*shardReservation, bool) {
 	return res, true
 }
 
-// putReserved 在已占住预算的实例上把流写成对象：
-// 逐块写 + fsync + 原子改名 + 目录 fsync；ctx 取消即中断并清理 pending。
+// putReserved writes the stream to an object on the instance whose budget is reserved:
+// chunked writes + fsync + atomic rename + directory fsync; a ctx cancellation interrupts and cleans up pending.
 func (s *Shard) putReserved(ctx context.Context, res *shardReservation, key string, r io.Reader, expected int64) (FileRef, error) {
 	defer res.release()
 	if expiry, ok := keyExpiry(key); ok {
@@ -379,8 +381,8 @@ func (s *Shard) putReserved(ctx context.Context, res *shardReservation, key stri
 	}, nil
 }
 
-// confirmExisting 对同键对象做幂等确认：流回读比对长度与 SHA-256。
-// 内容一致返回已存对象的摘要，不一致返回 ErrKeyConflict。
+// confirmExisting performs an idempotent check of a same-key object: it reads the stream back and compares
+// length and SHA-256. Identical content returns the stored digest; a mismatch returns ErrKeyConflict.
 func (s *Shard) confirmExisting(key string, size int64, r io.Reader) (string, error) {
 	file, err := os.Open(s.objectPath(key))
 	if err != nil {
@@ -417,7 +419,7 @@ func (s *Shard) confirmExisting(key string, size int64, r io.Reader) (string, er
 	return digest, nil
 }
 
-// OpenStream 按引用路由并返回只读流；引用与实例不符返回 ErrNotFound。
+// OpenStream routes by reference and returns a read-only stream; a reference not matching its instance returns ErrNotFound.
 func (f *Fleet) OpenStream(ref FileRef) (io.ReadCloser, error) {
 	if !validKey(ref.Key) {
 		return nil, errors.New("invalid object key")
@@ -431,8 +433,8 @@ func (f *Fleet) OpenStream(ref FileRef) (io.ReadCloser, error) {
 	return nil, ErrNotFound
 }
 
-// Verify 流式读回对象并核对长度与 SHA-256，不物化内容；
-// 这是接单侧"文件内容确认可恢复"与恢复窗口验收的统一原语。
+// Verify streams the object back and checks length and SHA-256 without materializing it;
+// this is the shared primitive for confirming on the intake side that file content is recoverable and for accepting a recovery window.
 func (f *Fleet) Verify(ref FileRef) error { return f.VerifyContext(context.Background(), ref) }
 
 func (f *Fleet) VerifyContext(ctx context.Context, ref FileRef) error {
@@ -472,7 +474,7 @@ func (f *Fleet) VerifyContext(ctx context.Context, ref FileRef) error {
 	return nil
 }
 
-// Delete 删除对象；文件缺失返回 nil（回收在写入中断窗口也必须能清行）。
+// Delete removes the object; a missing file reports nil (recovery must still clear rows in an interrupted-upload window).
 func (f *Fleet) Delete(ref FileRef) error { return f.DeleteCommitted(context.Background(), ref) }
 
 // DeleteCommitted removes an immutable terminal object from its recorded owner.
@@ -496,8 +498,9 @@ func (f *Fleet) DeleteCommitted(ctx context.Context, ref FileRef) error {
 	return ErrNotFound
 }
 
-// DeleteKey 在所有分片上按键删除对象，返回是否有实例删除成功。
-// 回收窗口使用它：上传可能因预检失败改派过实例，预留行里的意向分片不一定准。
+// DeleteKey deletes the object under this key on every shard and reports whether any instance succeeded.
+// Recovery uses it: uploads may have rerouted after pre-flight failures, so the intended shard recorded
+// in the reservation row is not necessarily authoritative.
 func (f *Fleet) DeleteKey(key string) (bool, error) {
 	return f.DeleteKeyContext(context.Background(), key)
 }

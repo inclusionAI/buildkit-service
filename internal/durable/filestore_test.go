@@ -130,7 +130,7 @@ func TestAllShardsUnhealthy(t *testing.T) {
 }
 
 func TestBudgetExhaustedMidStreamAborts(t *testing.T) {
-	// 预算恰好覆盖未知长度的第一档（8 MiB），第二档补不上时流已被消费。
+	// The budget exactly covers the first unknown-length tranche (8 MiB); the stream is consumed by the time the second tranche fails.
 	shard := mustShard(t, "one-tranche", t.TempDir(), WithShardBudget(defaultTranche))
 	fleet := mustFleet(t, shard)
 
@@ -185,7 +185,7 @@ func TestFleetRecreatedKeepsObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 进程重启 = 同目录重建实例；引用与对象必须都可恢复。
+	// A process restart rebuilds the instance over the same directory; references and objects must both be recoverable.
 	rebuilt := mustFleet(t,
 		mustShard(t, ref.StoreID, map[string]string{"store-a": dirA, "store-b": dirB}[ref.StoreID]))
 	if err := rebuilt.Verify(ref); err != nil {
@@ -242,8 +242,8 @@ func TestConcurrentUploadUsesSecondShard(t *testing.T) {
 	}
 }
 
-// zeroReader 是无分配的大输入源：按 8KiB 返回同样的零页，验证接单路径
-// 不随对象大小线性占用内存。
+// zeroReader is an allocation-free large input source: it returns the same zero page per 8KiB, verifying that
+// the intake path does not allocate memory linearly in object size.
 type zeroReader struct{ remaining int64 }
 
 func (z *zeroReader) Read(p []byte) (int, error) {

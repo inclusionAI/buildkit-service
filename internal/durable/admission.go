@@ -15,7 +15,7 @@ const admissionDBTimeout = 30 * time.Second
 
 var ErrBuildDeadlineTooLong = errors.New("timeout_seconds exceeds the configured build limit")
 
-// SubmitRequest 是一次接单的输入：ZIP 内容流、显式镜像与冻结参数。
+// SubmitRequest is one intake request: the ZIP content stream, the explicit image and frozen parameters.
 type SubmitRequest struct {
 	SyncWaitToken string
 	SyncWaitTTL   time.Duration
@@ -26,7 +26,7 @@ type SubmitRequest struct {
 	ImageType     string
 	Push          bool
 	TimeoutSec    int
-	// Zip 是 ZIP 内容流；ZipBytes>=0 表示已知长度，<0 表示未知长度按档计费。
+	// Zip is the ZIP content stream; ZipBytes>=0 means a known length, while <0 bills per-tranche as an unknown length.
 	Zip          io.Reader
 	ZipBytes     int64
 	ReserveBytes int64
@@ -118,7 +118,7 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 
 	ref, err := a.Fleet.Put(ctx, key, req.Zip, req.ZipBytes)
 	if err != nil {
-		// 预留留待巡检回收（pending 残尾已由 Put 清理）。
+		// The reservation is left for the reaper (Put already cleaned the pending remainder).
 		return nil, FileRef{}, fmt.Errorf("store zip: %w", err)
 	}
 	if ref.Key != key || !validRemoteRef(ref) {
@@ -186,8 +186,8 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 	return rec, ref, nil
 }
 
-// ReapOne 是巡检步进：认领一个过期预留、按键全实例删除对象、清散行。
-// 文件缺失（上传中断窗口）同样清行，重复调用安全。
+// ReapOne is one reaper step: claim an expired reservation, delete the object under its key on every
+// instance and clear the rows. A missing file still clears rows, and a repeated call is safe.
 func (a *Admission) ReapOne(ctx context.Context) (string, error) {
 	items, err := a.Store.ReapExpiredUploads(ctx, 1)
 	if err != nil {
