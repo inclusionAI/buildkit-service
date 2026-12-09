@@ -35,6 +35,28 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual((Path(directory)/'api-token').stat().st_mode & 0o777,0o600)
             finally:stack.lock.close()
 
+    def test_cadvisor_containerd_namespace_depends_on_docker_storage_driver(self):
+        cases = (
+            ('overlay2', []),
+            ('overlayfs', ['--containerd-namespace=moby']),
+            (None, ['--containerd-namespace=moby']),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'OBS_RUN_DIR': directory}):
+            stack = module.Stack()
+            try:
+                for driver, expected_flags in cases:
+                    with self.subTest(driver=driver):
+                        stack.state = {'name': 'bks-obs-0123456789'}
+                        if driver is not None:
+                            stack.state['docker_storage_driver'] = driver
+                        stack.prepare_config()
+                        compose = json.loads((Path(directory) / 'config/compose.yaml').read_text())
+                        command = compose['services']['cadvisor']['command']
+                        namespace_flags = [flag for flag in command if flag.startswith('--containerd-namespace=')]
+                        self.assertEqual(namespace_flags, expected_flags)
+            finally:
+                stack.lock.close()
+
     def test_ownership_mismatch_cannot_stop_resources(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,{'OBS_RUN_DIR':directory}):
             stack=module.Stack()

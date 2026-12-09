@@ -117,7 +117,17 @@ class Stack:
         endpoint = os.environ.get('DOCKER_HOST') or details['Endpoints']['docker']['Host']
         require(endpoint.startswith('unix://'), 'Use a local Unix Docker endpoint; remote host bind mounts are unsupported')
         require(shutil.disk_usage(self.directory).free > 20*1024**3, 'At least 20 GiB free space required')
-        self.state = {'schema':1,'name':'bks-obs-'+uuid.uuid4().hex[:10], 'endpoint':endpoint,'docker_root':info['DockerRootDir'],'architecture':'linux/amd64','phase':'prepared','containers':{},'followers':{}}
+        self.state = {
+            'schema': 1,
+            'name': 'bks-obs-' + uuid.uuid4().hex[:10],
+            'endpoint': endpoint,
+            'docker_root': info['DockerRootDir'],
+            'docker_storage_driver': info['Driver'],
+            'architecture': 'linux/amd64',
+            'phase': 'prepared',
+            'containers': {},
+            'followers': {},
+        }
         docker_config = self.directory / 'docker'
         docker_config.mkdir(mode=0o700, exist_ok=True)
         plugins = sorted({str(Path(p['Path']).parent) for p in info.get('ClientInfo',{}).get('Plugins',[]) if p.get('Name') in ('buildx','compose')})
@@ -146,6 +156,11 @@ class Stack:
         shutil.copyfile(CONFIG/'worker-entrypoint.sh',target/'worker-entrypoint.sh')
         (target/'buildkitd.toml').write_text('[registry."registry:5000"]\n  http = true\n[worker.oci]\n  gc = true\n  networkMode = "host"\n  gckeepstorage = 1024\n')
         compose=json.loads((CONFIG/'compose.yaml').read_text())
+        # Docker's containerd image store needs the moby namespace for snapshot lookups.
+        # With the classic image store, keep cAdvisor's default namespace so the
+        # generic containerd handler cannot take Docker workers and lose their Compose labels.
+        if self.state.get('docker_storage_driver', 'overlayfs') == 'overlayfs':
+            compose['services']['cadvisor']['command'].append('--containerd-namespace=moby')
         if not Path('/dev/kmsg').exists():
             compose['services']['cadvisor'].pop('devices',None)
         bindings={'worker1':['buildkitd.toml','worker-entrypoint.sh'],'worker2':['buildkitd.toml','worker-entrypoint.sh'],'cache1':['exporter.py'],'cache2':['exporter.py'],'prometheus':['prometheus.yaml','alerts.yaml'],'collector':['collector.yaml'],'tempo':['tempo.yaml'],'loki':['loki.yaml'],'grafana':['datasources.yaml','dashboards.yaml','dashboard.json'],'alertmanager':['alertmanager.yaml']}
@@ -354,7 +369,7 @@ class Stack:
             self.docker('run','--rm','--name',self.state['name']+'-batch-'+batch_tag[:8],'--label','buildkit.observability.owner='+self.state['name'],'--network',network,
                         '--volume',str(batch_root)+':/input:ro','--volume',str(output)+':/output',
                         '--env','OTEL_SERVICE_NAME=buildctl-batch','--env','OTEL_TRACES_EXPORTER=otlp','--env','OTEL_METRICS_EXPORTER=none','--env','OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317','--env','OTEL_BSP_SCHEDULE_DELAY=100',
-                        '--entrypoint','buildctl-batch',self.state['service_image_id'],'build','--image-dirs','/input','--addrs','tcp://worker1:9094','--result','/output/result','--logs','/output/failures.jsonl','--concurrency','1','--oci','--timeout','30',timeout=90,label='batch-'+batch_tag)
+                        '--entrypoint','buildctl-batch',self.state['service_image_id'],'build','--image-dirs','/input','--addrs','tcp://worker1:9094','--result','/output/result','--logs','/output/failures.jsonl','--concurrency','1','--oci','--timeout','30','--verbose',timeout=90,label='batch-'+batch_tag)
             event_lines=(self.directory/('batch-'+batch_tag+'.stderr.log')).read_text().splitlines()
             events=[json.loads(line) for line in event_lines if line.startswith('{')]
             batch_event=next(x for x in events if x.get('msg')=='batch_build_finished')
