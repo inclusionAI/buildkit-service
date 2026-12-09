@@ -77,6 +77,9 @@ func extractZip(src, dst string, maxExtractedBytes int64, maxArchiveFiles int) e
 		return fmt.Errorf("open zip: %w", err)
 	}
 	defer reader.Close()
+	return extractZipReader(&reader.Reader, dst, maxExtractedBytes, maxArchiveFiles)
+}
+func extractZipReader(reader *zip.Reader, dst string, maxExtractedBytes int64, maxArchiveFiles int) error {
 	if len(reader.File) > maxArchiveFiles {
 		return fmt.Errorf("%w: archive has %d entries, maximum is %d", errArchiveLimit, len(reader.File), maxArchiveFiles)
 	}

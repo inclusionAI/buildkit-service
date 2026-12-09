@@ -1,0 +1,173 @@
+package builddaemon
+
+import (
+	"context"
+	"io"
+
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/inclusionAI/buildkit-service/internal/durable"
+	"sync/atomic"
+
+	errdefs "github.com/containerd/errdefs"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+	spec "github.com/opencontainers/image-spec/specs-go"
+	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+func TestOversizedPrivateManifestIsNotAnAbsentAttempt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
+		w.Header().Set("Docker-Content-Digest", digest.FromString("existing").String())
+		w.Header().Set("Content-Length", "8388608")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	checker := newTestRegistryImageChecker(t, host, time.Second, "")
+	if _, err := checker.checkAttemptTag(t.Context(), host+"/pilot/img:attempt"); err == nil || errors.Is(err, errdefs.ErrNotFound) {
+		t.Fatalf("expected inconclusive tag lookup, got %v", err)
+	}
+}
+
+type recoveredOutputStore struct {
+	*attemptTestStore
+	output durable.Publication
+}
+
+func (s *recoveredOutputStore) SealOutput(_ context.Context, _ *durable.ExecutionLease, p durable.Publication) error {
+	s.output = p
+	return nil
+}
+
+func TestStageManifestVerifiesDependenciesAndFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name, format           string
+		boot, missing, success bool
+	}{
+		{"oci", "oci", false, false, true}, {"nydus", "nydus", true, false, true}, {"no bootstrap", "nydus", false, false, false}, {"missing config", "nydus", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blob := []byte("fixture")
+			layer := v1.Descriptor{MediaType: v1.MediaTypeImageLayerGzip, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+			if tc.boot {
+				layer.Annotations = map[string]string{"containerd.io/snapshot/nydus-bootstrap": "true"}
+			}
+			config := v1.Descriptor{MediaType: v1.MediaTypeImageConfig, Digest: digest.FromString("{}"), Size: 2}
+			raw, err := json.Marshal(v1.Manifest{Versioned: spec.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest, Config: config, Layers: []v1.Descriptor{layer}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "/blobs/") {
+					if r.Method != http.MethodHead {
+						t.Error("unexpected full blob transfer")
+						http.Error(w, "method", 405)
+						return
+					}
+					d := layer
+					if strings.HasSuffix(r.URL.Path, config.Digest.String()) {
+						d = config
+						if tc.missing {
+							http.NotFound(w, r)
+							return
+						}
+					}
+					w.Header().Set("Content-Length", strconv.FormatInt(d.Size, 10))
+					w.Header().Set("Docker-Content-Digest", d.Digest.String())
+					return
+				}
+				w.Header().Set("Docker-Content-Digest", digest.FromBytes(raw).String())
+				w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(raw)
+				}
+			}))
+			defer srv.Close()
+			host := strings.TrimPrefix(srv.URL, "http://")
+			checker := newTestRegistryImageChecker(t, host, time.Second, "")
+			_, err = checker.inspectImage(context.Background(), host+"/pilot/img:one", tc.format, nil)
+			if (err == nil) != tc.success {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+
+			t.Run("owner received export error", func(t *testing.T) {
+				x, lease, base, runner := newAttemptFixture(t)
+				store := &recoveredOutputStore{attemptTestStore: base}
+				x.store, x.publication = store, checker
+				x.cfg.Executor.repository, x.cfg.Executor.tagPrefix = host+"/pilot/img", "out-"
+				lease.Build.Image = x.cfg.Executor.repository + ":out-image"
+				lease.Build.ImageType, lease.Build.Push = tc.format, true
+				runner.err = &workerExportFailure{io.ErrUnexpectedEOF, durable.ExportFailed}
+				logs := x.logs.start(x.files, lease)
+				defer logs.close()
+				result := x.runStages(t.Context(), lease, logs, func() {})
+				if result.publish != tc.success || (result.err == nil) != tc.success {
+					t.Fatal("adoption disagrees with manifest verification", result)
+				}
+				if tc.success && (store.output.Digest != digest.FromBytes(raw).String() || store.output.Source == store.output.Target) {
+					t.Fatal("expected verified private attempt", store.output)
+				}
+				if !tc.success && store.output.Digest != "" {
+					t.Fatal("invalid artifact was checkpointed", store.output)
+				}
+			})
+		})
+	}
+}
+
+func TestStageValidationSharesRegistryToken(t *testing.T) {
+	blob := []byte("{}")
+	desc := v1.Descriptor{MediaType: v1.MediaTypeImageConfig, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	manifest, err := json.Marshal(v1.Manifest{Versioned: spec.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest, Config: desc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokenRequests, blobChecks atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokenRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"inspection-token"}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer inspection-token" {
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="http://%s/token",service="test",scope="repository:pilot/img:pull"`, r.Host))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/blobs/") {
+			if r.Method != http.MethodHead || !strings.HasSuffix(r.URL.Path, desc.Digest.String()) {
+				t.Errorf("unexpected blob check %s %s", r.Method, r.URL.Path)
+			}
+			blobChecks.Add(1)
+			w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+			w.Header().Set("Docker-Content-Digest", desc.Digest.String())
+			return
+		}
+		w.Header().Set("Docker-Content-Digest", digest.FromBytes(manifest).String())
+		w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifest)))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(manifest)
+		}
+	}))
+	defer registry.Close()
+	host := strings.TrimPrefix(registry.URL, "http://")
+	checker := newTestRegistryImageChecker(t, host, time.Second, "")
+	if _, err := checker.inspectImage(t.Context(), host+"/pilot/img:built", "oci", nil); err != nil {
+		t.Fatal(err)
+	}
+	if tokenRequests.Load() != 1 || blobChecks.Load() != 1 {
+		t.Fatalf("token transactions=%d, verified blobs=%d; want one of each", tokenRequests.Load(), blobChecks.Load())
+	}
+}

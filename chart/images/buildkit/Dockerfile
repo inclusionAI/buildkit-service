@@ -14,7 +14,7 @@
 #   docker buildx build --build-arg BASE_IMAGE=moby/buildkit:latest ...
 ARG BASE_IMAGE=ghcr.io/nydusaccelerator/buildkit:v0.31.1-nydus.1
 
-ARG GO_IMAGE=golang:1.23
+ARG GO_IMAGE=golang:1.25
 ARG ALPINE_IMAGE=alpine:3.22
 
 FROM ${GO_IMAGE} AS builder
@@ -31,6 +31,8 @@ COPY pkg/ pkg/
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -o /out/buildctl-daemon ./cmd/buildctl-daemon && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -o /out/buildctl-filestore ./cmd/buildctl-filestore && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -o /out/buildkit-observer ./cmd/buildkit-observer && \
     CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
@@ -64,6 +66,7 @@ RUN if command -v apk >/dev/null 2>&1; then \
     fi
 COPY --from=cni-plugins /out/ /usr/lib/cni/
 COPY --from=builder /out/buildctl-daemon /usr/bin/buildctl-daemon
+COPY --from=builder /out/buildctl-filestore /usr/bin/buildctl-filestore
 COPY --from=builder /out/buildkit-observer /usr/bin/buildkit-observer
 COPY --from=builder /out/buildctl-batch /usr/bin/buildctl-batch
 COPY --from=builder /out/grpcurl /usr/bin/grpcurl

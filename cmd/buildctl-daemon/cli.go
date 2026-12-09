@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/inclusionAI/buildkit-service/internal/builddaemon"
 	"github.com/inclusionAI/buildkit-service/pkg/telemetry"
@@ -29,7 +30,18 @@ func newDaemonApp(run daemonRunner) *cli.App {
 	return &cli.App{
 		Name:  "buildctl-daemon",
 		Usage: "HTTP API daemon for direct BuildKit image builds",
-		Flags: []cli.Flag{
+		Flags: append(builddaemon.ExecutorFlags(), []cli.Flag{
+
+			&cli.BoolFlag{Name: "durable-entry", Usage: "serve the shared PostgreSQL-backed ADX build intake without starting workers"},
+			&cli.StringFlag{Name: "durable-scope", Value: "adx", Usage: "shared durable entry scope"},
+			&cli.Int64Flag{Name: "durable-max-queued-builds", Value: 1000, Usage: "database-wide upper bound for nonterminal builds and upload reservations; set both queue limits to 0 to disable database-wide queue quotas"},
+			&cli.Int64Flag{Name: "durable-max-queued-bytes", Value: 128 << 30, Usage: "database-wide upper bound for nonterminal build input bytes and upload reservations; set both queue limits to 0 to disable database-wide queue quotas"},
+			&cli.DurationFlag{Name: "durable-sync-wait-ttl", Value: 30 * time.Second, Usage: "cancel an unfinished synchronous build if its waiting HTTP owner stops renewing"},
+			&cli.DurationFlag{Name: "durable-max-build-time", Value: 24 * time.Hour, Usage: "maximum accepted build duration including queue, retries and Solve"},
+			&cli.DurationFlag{Name: "durable-upload-timeout", Value: 15 * time.Minute, Usage: "maximum wall clock for receiving a durable multipart request body"},
+			&cli.IntFlag{Name: "durable-min-sync-replicas", Usage: "minimum synchronously flushed PostgreSQL standbys required for durable intake"},
+			&cli.IntFlag{Name: "durable-upload-concurrency", Value: 8, Usage: "maximum uploads being received by this durable entry"},
+			&cli.Int64Flag{Name: "input-budget-bytes", Usage: "input disk budget in bytes"},
 			&cli.StringFlag{Name: "listen", Value: defaults.Listen, Usage: "HTTP listen address"},
 			&cli.StringFlag{Name: "buildkitd-addr", Value: defaults.BuildkitdAddrs, Usage: "comma-separated buildkitd addresses"},
 			&cli.StringFlag{Name: "auth-token", Usage: "Bearer token required for /v1 APIs; empty disables auth"},
@@ -58,7 +70,7 @@ func newDaemonApp(run daemonRunner) *cli.App {
 			&cli.StringFlag{Name: "tlskey", Usage: "client key for buildkitd TLS"},
 			&cli.StringFlag{Name: "tlsdir", Usage: "directory containing ca.pem, cert.pem, key.pem for buildkitd TLS"},
 			&cli.StringFlag{Name: "tlsservername", Usage: "server name for buildkitd TLS verification"},
-		},
+		}...),
 		Action: func(c *cli.Context) error {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -73,7 +85,11 @@ func newDaemonApp(run daemonRunner) *cli.App {
 }
 
 func configFromCLI(c *cli.Context) builddaemon.Config {
-	return builddaemon.Config{
+	checks := c.Int("registry-check-concurrency")
+	if c.Bool("durable-entry") && !c.IsSet("registry-check-concurrency") {
+		checks = 512
+	}
+	cfg := builddaemon.Config{
 		Listen:             c.String("listen"),
 		BuildkitdAddrs:     c.String("buildkitd-addr"),
 		AuthToken:          c.String("auth-token"),
@@ -96,7 +112,7 @@ func configFromCLI(c *cli.Context) builddaemon.Config {
 		RLimitNoFile:       c.Uint64("rlimit-nofile"),
 		RegistryTimeout:    c.Duration("registry-check-timeout"),
 		RegistryRules:      c.String("registry-check-host-rules"),
-		RegistryChecks:     c.Int("registry-check-concurrency"),
+		RegistryChecks:     checks,
 		TLS: builddaemon.TLSConfig{
 			CACert:     c.String("tlscacert"),
 			Cert:       c.String("tlscert"),
@@ -105,4 +121,18 @@ func configFromCLI(c *cli.Context) builddaemon.Config {
 			ServerName: c.String("tlsservername"),
 		},
 	}
+	if c.Bool("durable-entry") || c.Bool("durable-executor") {
+		cfg.Executor = builddaemon.ExecutorConfigFromCLI(c)
+		cfg.DurableSyncWaitTTL = c.Duration("durable-sync-wait-ttl")
+		cfg.DurableMaxQueuedBuilds = c.Int64("durable-max-queued-builds")
+		cfg.DurableMaxQueuedBytes = c.Int64("durable-max-queued-bytes")
+		cfg.DurableUploadTimeout = c.Duration("durable-upload-timeout")
+		cfg.DurableMaxBuildTime = c.Duration("durable-max-build-time")
+		cfg.DurableMinSync = c.Int("durable-min-sync-replicas")
+		cfg.DurableEntry = c.Bool("durable-entry")
+		cfg.DurableScope = c.String("durable-scope")
+		cfg.DurableUploads = c.Int("durable-upload-concurrency")
+		cfg.InputBudget = c.Int64("input-budget-bytes")
+	}
+	return cfg
 }

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/inclusionAI/buildkit-service/internal/durable"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -36,13 +39,16 @@ type buildRunner interface {
 }
 
 type buildRunRequest struct {
-	ContextDir   string
-	BuildkitAddr string
-	Image        string
-	Format       string
-	Target       string
-	NoCache      bool
-	BuildArgs    map[string]string
+	OnWorkerProgress    func()
+	SolveRef, SourceKey string
+	Push                bool
+	ContextDir          string
+	BuildkitAddr        string
+	Image               string
+	Format              string
+	Target              string
+	NoCache             bool
+	BuildArgs           map[string]string
 }
 
 func isRetryableBuildkitAddrError(err error, buildkitAddr string) bool {
@@ -107,6 +113,7 @@ func errorMentionsBuildkitAddr(msg, buildkitAddr string) bool {
 }
 
 type buildStep struct {
+	SourceKey  string
 	Image      string
 	Format     string
 	BaseImage  string
@@ -241,24 +248,37 @@ func (r *realBuildRunner) Build(ctx context.Context, req buildRunRequest, log io
 		return nil, fmt.Errorf("load docker config: %w", err)
 	}
 	statusCh := make(chan *buildkit.SolveStatus)
-	done := make(chan struct{})
+	done := make(chan string, 1)
 	go func() {
-		defer close(done)
-		writeSolveStatus(log, statusCh)
+		done <- writeSolveStatus(log, statusCh, req.OnWorkerProgress)
 	}()
 
+	attrs := outputAttrs(req.Image, req.Format)
+	if req.SolveRef != "" {
+		attrs["push"] = strconv.FormatBool(req.Push)
+	}
 	resp, err := client.Solve(ctx, nil, buildkit.SolveOpt{
+		Ref:       req.SolveRef,
+		SharedKey: req.SourceKey,
 		Exports: []buildkit.ExportEntry{{
 			Type:  buildkit.ExporterImage,
-			Attrs: outputAttrs(req.Image, req.Format),
+			Attrs: attrs,
 		}},
 		LocalDirs:     map[string]string{"context": req.ContextDir, "dockerfile": req.ContextDir},
 		Frontend:      buildkitDockerFrontend,
 		FrontendAttrs: frontendAttrs(req.Target, req.NoCache, req.BuildArgs),
 		Session:       []session.Attachable{authprovider.NewDockerAuthProvider(authprovider.DockerAuthProviderConfig{ConfigFile: dockerConfig})},
 	}, statusCh)
-	<-done
+	exportFailure := <-done
 	if err != nil {
+		if exportFailure != "" && req.Push && req.SolveRef != "" && ctx.Err() == nil {
+			// BuildKit may report only a closed pipe in the terminal export vertex
+			// while the Solve RPC retains the registry HTTP status.
+			if exportFailure == durable.ExportFailed && registryBadGatewayStatus.MatchString(err.Error()) {
+				exportFailure = durable.ExportRegistryGateway
+			}
+			return nil, &workerExportFailure{err, exportFailure}
+		}
 		return nil, err
 	}
 	return resp.ExporterResponse, nil
@@ -343,11 +363,50 @@ func resolveTLSConfig(tls TLSConfig) (TLSConfig, error) {
 	}, nil
 }
 
-func writeSolveStatus(w io.Writer, statusCh <-chan *buildkit.SolveStatus) {
+type logText []byte
+
+func (t logText) MarshalJSON() ([]byte, error) { return json.Marshal(string(t)) }
+
+// Use the worker status stream for state evidence even when diagnostic logs are dropped.
+type workerExportFailure struct {
+	cause error
+	kind  string
+}
+
+func (e *workerExportFailure) Error() string { return e.cause.Error() }
+func (e *workerExportFailure) Unwrap() error { return e.cause }
+
+// Match the status in a registry error, never a digest, port or Dockerfile exit code.
+var registryBadGatewayStatus = regexp.MustCompile(`(?i)(?:\b502\s+bad gateway\b|\b(?:status(?: code)?|http/[12](?:\.[01])?)[: ]+502\b)`)
+
+func writeSolveStatus(w io.Writer, statusCh <-chan *buildkit.SolveStatus, onWorkerProgress func()) string {
+	var failure string
 	encoder := json.NewEncoder(w)
+	emit := func(fields map[string]any, _ int) { _ = encoder.Encode(fields) }
+	if logs, ok := w.(*executorLog); ok {
+		emit = logs.record
+	}
 	for status := range statusCh {
+		if status == nil {
+			continue
+		}
+		if onWorkerProgress != nil && (len(status.Vertexes) != 0 || len(status.Statuses) != 0 || len(status.Logs) != 0) {
+			onWorkerProgress()
+			onWorkerProgress = nil
+		}
 		for _, vertex := range status.Vertexes {
-			_ = encoder.Encode(map[string]any{
+			if vertex.Name == "exporting to image" && vertex.Completed != nil && vertex.Error != "" {
+				// Store a bounded classification. Registry errors can contain signed URLs.
+				if failure == "" {
+					failure = durable.ExportFailed
+				}
+				if registryBadGatewayStatus.MatchString(vertex.Error) {
+					failure = durable.ExportRegistryGateway
+				} else if failure != durable.ExportRegistryGateway && strings.Contains(vertex.Error, "failed to fetch oauth token") && strings.Contains(vertex.Error, "TLS handshake timeout") {
+					failure = durable.ExportRegistryAuthTLS
+				}
+			}
+			emit(map[string]any{
 				"type":      "vertex",
 				"digest":    vertex.Digest.String(),
 				"name":      vertex.Name,
@@ -355,34 +414,47 @@ func writeSolveStatus(w io.Writer, statusCh <-chan *buildkit.SolveStatus) {
 				"error":     vertex.Error,
 				"started":   vertex.Started,
 				"completed": vertex.Completed,
-			})
+			}, len(vertex.Name)+len(vertex.Error)+len(vertex.Digest))
 		}
 		for _, progress := range status.Statuses {
-			_ = encoder.Encode(map[string]any{
+			emit(map[string]any{
 				"type":      "status",
 				"id":        progress.ID,
 				"name":      progress.Name,
 				"current":   progress.Current,
 				"total":     progress.Total,
 				"timestamp": progress.Timestamp,
-			})
+			}, len(progress.ID)+len(progress.Name))
 		}
 		for _, log := range status.Logs {
-			_ = encoder.Encode(map[string]any{
+			emit(map[string]any{
 				"type":      "log",
 				"stream":    log.Stream,
-				"data":      string(log.Data),
+				"data":      logText(log.Data),
 				"timestamp": log.Timestamp,
-			})
+			}, len(log.Data))
 		}
 		for _, warning := range status.Warnings {
-			_ = encoder.Encode(map[string]any{
+			size := len(warning.Short) + len(warning.URL) + 24*len(warning.Detail)
+			for _, line := range warning.Detail {
+				size += len(line)
+			}
+			emit(map[string]any{
 				"type":   "warning",
 				"level":  warning.Level,
-				"short":  string(warning.Short),
+				"short":  logText(warning.Short),
 				"detail": warning.Detail,
 				"url":    warning.URL,
-			})
+			}, size)
 		}
 	}
+	return failure
+}
+
+func durableBuildSteps(image, imageType string, push bool) []buildStep {
+	steps := buildStepsForImageType(image, imageType)
+	if !push && imageType == imageTypeBoth {
+		steps[1].BaseImage = ""
+	}
+	return steps
 }

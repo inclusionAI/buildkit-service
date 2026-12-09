@@ -3,7 +3,7 @@ BATCH_PKG     := ./cmd/buildctl-batch
 DAEMON_BINARY := ./bin/buildctl-daemon
 DAEMON_PKG    := ./cmd/buildctl-daemon
 OBSERVER_BINARY := ./bin/buildkit-observer
-BINARIES      := $(BATCH_BINARY) $(DAEMON_BINARY) $(OBSERVER_BINARY)
+BINARIES      := $(BATCH_BINARY) $(DAEMON_BINARY) $(OBSERVER_BINARY) ./bin/buildctl-filestore
 GO            ?= go
 UV            ?= uv
 GOARCH        ?= $(shell $(GO) env GOARCH)
@@ -11,7 +11,12 @@ GOOS          ?= linux
 
 .PHONY: all clean test buildctl-batch buildctl-daemon
 
-all: buildctl-batch buildctl-daemon buildkit-observer
+all: buildctl-batch buildctl-daemon buildkit-observer buildctl-filestore
+
+.PHONY: buildctl-filestore
+buildctl-filestore:
+	mkdir -p ./bin
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -o ./bin/buildctl-filestore ./cmd/buildctl-filestore
 
 buildctl-batch:
 	mkdir -p $(dir $(BATCH_BINARY))

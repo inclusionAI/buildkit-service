@@ -1,0 +1,95 @@
+// Package durable 实现 ADX 持久化构建的接单存储：PostgreSQL 任务表与
+// 按实例分片的文件服务。T02 交付范围见 buildctl-daemon-durable-execution-todo.md。
+package durable
+
+import (
+	"context"
+	_ "embed"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+)
+
+//go:embed migrations/001_init.sql
+var migration001 string
+
+//go:embed migrations/002_reaper_lease.sql
+var migration002 string
+
+//go:embed migrations/003_http.sql
+var migration003 string
+
+//go:embed migrations/004_queue_gc.sql
+var migration004 string
+
+//go:embed migrations/005_sync_wait.sql
+var migration005 string
+
+//go:embed migrations/006_execution.sql
+var migration006 string
+
+//go:embed migrations/007_observed_worker.sql
+var migration007 string
+
+//go:embed migrations/008_publication.sql
+var migration008 string
+
+//go:embed migrations/009_async_logs.sql
+var migration009 string
+
+//go:embed migrations/010_export_failure.sql
+var migration010 string
+
+//go:embed migrations/011_publication_retries.sql
+var migration011 string
+
+//go:embed migrations/012_success_input_gc.sql
+var migration012 string
+
+// Keep migrations in ascending version order.
+var migrationFiles = []struct {
+	version int
+	sql     string
+}{
+	{1, migration001},
+	{2, migration002},
+	{3, migration003},
+	{4, migration004},
+	{5, migration005},
+	{6, migration006},
+	{7, migration007},
+	{8, migration008},
+	{9, migration009},
+	{10, migration010},
+	{11, migration011},
+	{12, migration012},
+}
+
+// Migrate 在连接上按版本号执行未应用的迁移；重复调用安全。
+func Migrate(ctx context.Context, conn *pgx.Conn) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		// Serialize first startup of independent replicas, including the first DDL.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1204437221, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+			return err
+		}
+		for _, m := range migrationFiles {
+			var applied bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=$1)`, m.version).Scan(&applied); err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
+			if _, err := tx.Exec(ctx, m.sql); err != nil {
+				return fmt.Errorf("apply migration %d: %w", m.version, err)
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, m.version); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

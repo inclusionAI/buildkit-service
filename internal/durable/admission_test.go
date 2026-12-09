@@ -1,0 +1,187 @@
+package durable
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func openAdmission(t *testing.T) (*Admission, *Fleet) {
+	t.Helper()
+	store := openTestStore(t, testDSN(t))
+	fleet := mustFleet(t,
+		mustShard(t, "store-a", t.TempDir()),
+		mustShard(t, "store-b", t.TempDir()))
+	admission := &Admission{
+		Store:       store,
+		Fleet:       fleet,
+		EntryScope:  "compat-test",
+		UploadTTL:   5 * time.Minute,
+		MaxDeadline: 30 * time.Minute,
+	}
+	return admission, fleet
+}
+
+func TestAdmissionSubmitQueuesBuild(t *testing.T) {
+	admission, local := openAdmission(t)
+	local.Shards()[0].SetHealthy(false)
+	payload := []byte("FROM scratch\n")
+
+	rec, ref, err := admission.Submit(context.Background(), SubmitRequest{
+		Image:      "registry.example.test/compat/ns:submitted",
+		Push:       false,
+		TimeoutSec: 900,
+		Zip:        bytes.NewReader(payload),
+		ZipBytes:   int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if rec.State != "queued" || rec.Image != "registry.example.test/compat/ns:submitted" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	if ref.StoreID != "store-b" || ref.StoreID != rec.FileStoreID || ref.SHA256 != rec.SHA256 {
+		t.Fatalf("file reference drifted from the committed build: %+v", ref)
+	}
+	// 202 原语等价于对外可查询：原 ID 立即可查且输入可恢复读取。
+	got, err := admission.Store.GetBuild(context.Background(), rec.ID)
+	if err != nil {
+		t.Fatalf("get submitted build: %v", err)
+	}
+	if got.ID != rec.ID {
+		t.Fatalf("id mismatch: %+v", got)
+	}
+	rebuilt := mustFleet(t, mustShard(t, "store-a", local.Shards()[0].Dir()), mustShard(t, "store-b", local.Shards()[1].Dir()))
+	if err := rebuilt.Verify(FileRef{StoreID: got.FileStoreID, Key: got.ObjectKey, Bytes: got.FileBytes, SHA256: got.SHA256}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdmissionSubmitRejectsOversizeDeadline(t *testing.T) {
+	admission, _ := openAdmission(t)
+	_, _, err := admission.Submit(context.Background(), SubmitRequest{
+		Image:      "registry.example.test/compat/ns:toolarge",
+		Zip:        strings.NewReader("x"),
+		ZipBytes:   1,
+		TimeoutSec: 99999, // 超出 MaxDeadline
+	})
+	if err == nil || errors.Is(err, ErrUploadGone) {
+		t.Fatalf("want deadline rejection, got %v", err)
+	}
+}
+
+// Submit 在文件写到一半后事务被打断（时间窗口二），未提交对象必须交给
+// 巡检按键清理，且不留下任何可查询任务；清理不依赖预留时的意向分片。
+func TestAdmissionReapCleansOrphanKeyAcrossShards(t *testing.T) {
+	admission, local := openAdmission(t)
+	id := newBuildID(t)
+	payload := []byte("orphan from interrupted commit")
+	err := admission.Store.ReserveUpload(context.Background(), UploadReservation{
+		BuildID: id, StoreID: "store-orphan-intent", ObjectKey: id,
+		ReservedBytes: int64(len(payload)), Image: "r.test/ns:orphan",
+		Mode: "default_mode", ImageType: "nydus", Push: false,
+		ExpiresIn: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admission.Fleet.Put(context.Background(), id, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admission.Store.pool.Exec(context.Background(),
+		`UPDATE uploads SET expires_at = now() - interval '1 second' WHERE build_id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	reaped, err := admission.ReapOne(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reaped != id {
+		t.Fatalf("reaped %q, want %q", reaped, id)
+	}
+	// 键在任意分片上都必须消失——意向 store id 与真实落点无关。
+	for _, shard := range local.Shards() {
+		if removed, err := local.DeleteKey(id); err != nil || removed {
+			t.Fatalf("object survived reaping on %s: removed=%v err=%v", shard.ID(), removed, err)
+		}
+	}
+	if _, err := admission.Store.CommitUpload(context.Background(), UploadCommit{BuildID: id}); !errors.Is(err, ErrUploadGone) {
+		t.Fatalf("late commit after reap must fail, got %v", err)
+	}
+}
+
+func TestReaperReclaimsAbandonedLease(t *testing.T) {
+	a, local := openAdmission(t)
+	ctx := context.Background()
+	id := newBuildID(t)
+	if err := a.Store.ReserveUpload(ctx, UploadReservation{BuildID: id, ObjectKey: id, StoreID: "one", ExpiresIn: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	path := local.Shards()[0].pendingPath(id)
+	if err := os.WriteFile(path, []byte("interrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.pool.Exec(ctx, "UPDATE uploads SET expires_at=now()-interval '1 second' WHERE build_id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	items, err := a.Store.ReapExpiredUploads(ctx, 1)
+	if err != nil || len(items) != 1 || items[0].BuildID != id {
+		t.Fatalf("claim %s: %+v %v", id, items, err)
+	}
+	// Simulate process loss immediately after the claim; nothing called Ack.
+	if _, err := a.Store.pool.Exec(ctx, "UPDATE uploads SET reap_after=now()-interval '1 second' WHERE build_id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.ReapOne(ctx)
+	if got != id || err != nil {
+		t.Fatalf("retry claim %s: %q %v", id, got, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan pending file: %v", err)
+	}
+}
+
+func TestMalformedUploadStorageIsReleasedBeforeDeadline(t *testing.T) {
+	a, local := openAdmission(t)
+	a.UploadTTL = time.Hour
+	ctx := context.Background()
+	var ref FileRef
+	rejected := errors.New("invalid trailing field")
+	_, _, err := a.Submit(ctx, SubmitRequest{Zip: strings.NewReader("x"), ZipBytes: 1, Finalize: func(_ context.Context, stored FileRef, _ *SubmitRequest) error { ref = stored; return rejected }})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("finalize: %v", err)
+	}
+	if err := local.Verify(ref); err != nil {
+		t.Fatalf("expected stored upload: %v", err)
+	}
+	id, err := a.ReapOne(ctx)
+	if err != nil || id == "" {
+		t.Fatalf("early reap: %q %v", id, err)
+	}
+	if err := local.Verify(ref); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("aborted object retained: %v", err)
+	}
+	var waiting bool
+	if err := a.Store.pool.QueryRow(ctx, "SELECT state='reaping' AND reap_after>now() FROM uploads WHERE build_id=$1", id).Scan(&waiting); err != nil || !waiting {
+		t.Fatalf("missing final sweep: %t %v", waiting, err)
+	}
+}
+
+func TestDefaultDeadlineRespectsServiceCap(t *testing.T) {
+	admission, _ := openAdmission(t)
+	admission.MaxDeadline = 7 * time.Second
+	rec, _, err := admission.Submit(t.Context(), SubmitRequest{
+		Image: "example.test/local:item", Zip: strings.NewReader("zip"), ZipBytes: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duration := rec.DeadlineAt.Sub(rec.CreatedAt); duration != 7*time.Second {
+		t.Fatalf("deadline = %v", duration)
+	}
+}

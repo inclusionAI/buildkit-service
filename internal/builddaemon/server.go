@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,15 +16,17 @@ import (
 )
 
 type buildServer struct {
-	cfg       Config
-	store     *taskStore
-	pool      *addrPool
-	runner    buildRunner
-	images    imageChecker
-	modes     *buildModes
-	scheduler *buildModeScheduler
-	router    targetRouter
-	metrics   daemonMetrics
+	submitting atomic.Int64
+	durable    *durableEntry
+	cfg        Config
+	store      *taskStore
+	pool       *addrPool
+	runner     buildRunner
+	images     imageChecker
+	modes      *buildModes
+	scheduler  *buildModeScheduler
+	router     targetRouter
+	metrics    daemonMetrics
 	// globalSem caps builds running concurrently across all buildkitd
 	// addresses. nil disables the global limit (per-address concurrency
 	// still applies). Tasks over the limit stay queued until a slot frees.
@@ -40,11 +43,21 @@ func (s *buildServer) routes() *echo.Echo {
 	e.GET("/healthz", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	})
-	e.GET("/metrics", s.handleMetrics)
+	if s.durable != nil {
+		e.GET("/metrics", s.durableMetrics)
+	} else {
+		e.GET("/metrics", s.handleMetrics)
+	}
 
 	v1 := e.Group("/v1")
 	if s.cfg.AuthToken != "" {
 		v1.Use(bearerAuthMiddleware(s.cfg.AuthToken))
+	}
+	if s.durable != nil {
+		v1.HEAD("/images", s.handleHeadImage)
+		v1.GET("/drain-status", s.handleDrainStatus)
+		s.durableRoutes(v1)
+		return e
 	}
 	v1.POST("/builds", s.handleCreateBuild)
 	v1.GET("/builds", s.handleListBuilds)
@@ -160,4 +173,32 @@ func (s *buildServer) handleMetrics(c echo.Context) error {
 		return err
 	}
 	return c.Blob(http.StatusOK, "text/plain; version=0.0.4", []byte(b.String()))
+}
+
+func (s *buildServer) draining() (bool, error) {
+	_, err := os.Lstat(filepath.Join(s.cfg.WorkDir, ".draining"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+func (s *buildServer) handleDrainStatus(c echo.Context) error {
+	draining, err := s.draining()
+	if err != nil {
+		return c.NoContent(http.StatusServiceUnavailable)
+	}
+	submitting := s.submitting.Load()
+	s.store.mu.RLock()
+	retained := len(s.store.tasks)
+	s.store.mu.RUnlock()
+	view := map[string]any{"draining": draining, "submitting": submitting, "retained": retained, "replaceable": draining && submitting == 0 && retained == 0}
+	if s.durable != nil {
+		work, err := s.durable.admission.Store.ScopeWork(c.Request().Context(), s.cfg.DurableScope)
+		if err != nil {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
+		view["scope_work"] = work
+		view["scope_work_idle"] = work.Idle()
+	}
+	return c.JSON(http.StatusOK, view)
 }

@@ -1317,3 +1317,46 @@ observability:
     enabled: false
     labels:
       grafana_dashboard: "1"
+adx:
+  enabled: false
+  daemonImage: ""       # Contains buildctl-daemon, sh and curl.
+  filestoreImage: ""    # Contains buildctl-filestore.
+  secretName: ""        # Keys: database-url, api-token, shard-token
+  scope: adx
+  defaultMode: default_mode
+  pool: adx
+  poolConcurrency: 448
+  entry:
+    replicas: 2
+    uploadConcurrency: 256
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {cpu: "1", memory: 2Gi}
+    hpa:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 75
+  executor:
+    replicas: 1
+    concurrency: 448
+    inputBudgetBytes: "51539607552"
+    workersConfigMap: ""  # workers.json contains the trusted inventory for this pool.
+    publishRepositories: ""
+    publishTagPrefix: ""
+    dockerConfigSecret: "" # kubernetes.io/dockerconfigjson
+    resources:
+      requests: {cpu: 2500m, memory: 16Gi}
+      limits: {cpu: 2500m, memory: 16Gi}
+  filestore:
+    size: 900Gi
+    storageClassName: null # null selects the cluster default; "" disables dynamic provisioning.
+    maxConcurrent: 64
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {cpu: "1", memory: 2Gi}
+    # Each stable ID creates one Pod, one Service and one RWO PVC.
+    # Per-shard overrides: size, storageClassName, writable.
+    shards:
+      - id: a
+      - id: b

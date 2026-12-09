@@ -1,0 +1,334 @@
+package builddaemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/inclusionAI/buildkit-service/internal/durable"
+	"github.com/inclusionAI/buildkit-service/internal/testcompat"
+	"github.com/jackc/pgx/v5"
+)
+
+type durableHTTPFixture struct {
+	client      *compat.Client
+	store       *durable.Store
+	files       *durable.RemoteFleet
+	admin       *pgx.Conn
+	schema      string
+	uploadSlots chan struct{}
+}
+
+func newDurableHTTPFixture(t *testing.T) durableHTTPFixture {
+	t.Helper()
+	dsn := os.Getenv("DURABLE_TEST_DATABASE")
+	if dsn == "" {
+		t.Skip("set DURABLE_TEST_DATABASE to run PostgreSQL integration tests")
+	}
+	ctx := t.Context()
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close(context.Background()) })
+	schema := fmt.Sprintf("intake_lock_%x", time.Now().UnixNano())
+	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := u.Query()
+		params.Set("search_path", schema)
+		u.RawQuery = params.Encode()
+		dsn = u.String()
+	} else {
+		dsn += " search_path=" + schema
+	}
+	store, err := durable.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	shard, err := durable.NewShard("a", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := durable.NewShardHandler(shard, compatToken, 1<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := httptest.NewServer(handler)
+	t.Cleanup(host.Close)
+	files, err := durable.NewRemoteFleet(map[string]string{"a": host.URL}, compatToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newTestServer(t, compatToken, nil)
+	server.cfg.DurableUploadTimeout = time.Minute
+	server.cfg.DurableSyncWaitTTL = time.Minute
+	server.durable = &durableEntry{
+		admission: &durable.Admission{Store: store, Fleet: files, UploadTTL: time.Minute, KeepTTL: time.Hour, EntryScope: "test"},
+		files:     files, slots: make(chan struct{}, 1), bodyLimit: 1 << 20,
+	}
+	entry := httptest.NewServer(server.routes())
+	t.Cleanup(entry.Close)
+	token := compatToken
+	client := &compat.Client{BaseURL: entry.URL, Token: &token, HTTP: &http.Client{Timeout: 12 * time.Second}}
+	return durableHTTPFixture{client: client, store: store, files: files, admin: admin, schema: schema, uploadSlots: server.durable.slots}
+}
+
+// Exercise the normal HTTP path with a live PostgreSQL transaction that never
+// releases the lock on its own. A client deadline bounds a failing regression.
+func TestDurableDatabaseLockReleasesUploadSlot(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	ctx := t.Context()
+	admin, schema, client := f.admin, f.schema, f.client
+	// Let the bounded 30-second commit deadline produce the HTTP response.
+	client.HTTP.Timeout = 40 * time.Second
+	zip := compat.MetadataZip("registry.example.test/compat/app:tag")
+	lock, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(ctx)
+	if _, err := lock.Exec(ctx, "LOCK TABLE "+schema+".builds IN SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	// Queue reads and upload reservations proceed. Only the INSERT of the
+	// accepted build is blocked by the test transaction.
+	resp, body, msg := compat.CreateBuild(client, zip, nil)
+	if msg != "" || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("locked commit: %s %s", msg, body)
+	}
+	var failed int
+	err = lock.QueryRow(ctx, "SELECT count(*) FROM "+schema+".uploads WHERE state='reaping'").Scan(&failed)
+	if err != nil || failed != 1 || len(f.uploadSlots) != 0 {
+		t.Fatalf("failed reservations=%d occupied uploads=%d err=%v", failed, len(f.uploadSlots), err)
+	}
+	if err := lock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resp, body, msg = compat.CreateBuild(client, zip, nil)
+	if msg != "" || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("next POST after unlocking: %s %s", msg, body)
+	}
+
+	// Once a sync submission commits it releases the input slot and polls
+	// its result. Block that read and its disconnect cleanup with a DDL lock.
+	waitResult := make(chan error, 1)
+	go func() {
+		response, body, message := compat.CreateBuild(client, zip, map[string]string{"sync": "true"})
+		if message != "" || response.StatusCode != http.StatusServiceUnavailable {
+			waitResult <- fmt.Errorf("locked sync read: %s %s", message, body)
+			return
+		}
+		waitResult <- nil
+	}()
+	registered, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for {
+		var exists bool
+		if err := admin.QueryRow(registered, "SELECT EXISTS (SELECT 1 FROM "+schema+".builds WHERE sync_wait_token IS NOT NULL)").Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	readLock, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readLock.Rollback(ctx)
+	if _, err := readLock.Exec(ctx, "LOCK TABLE "+schema+".builds IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waitResult; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A successful commit with a lost ACK must not cause a second object or log index.
+type lostAppendAck struct {
+	executorLogStore
+	lost bool
+}
+
+func (s *lostAppendAck) AppendExecutionLog(ctx context.Context, l *durable.ExecutionLease, seq int64, ref durable.FileRef) error {
+	if err := s.executorLogStore.AppendExecutionLog(ctx, l, seq, ref); err != nil {
+		return err
+	}
+	if !s.lost {
+		s.lost = true
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestDurableHTTPLogsCatchUpAfterTerminal(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	ctx := t.Context()
+	resp, body, msg := compat.CreateBuild(f.client, compat.ZipBytes(map[string]string{"Dockerfile": "FROM scratch\n"}), map[string]string{"image": "registry.example.test/compat/async:one", "image_type": "both", "push": "false", "retry": "0"})
+	if msg != "" || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit: %v %s %s", resp, msg, body)
+	}
+	task, msg := compat.DecodeJSON(body)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	id := task["id"].(string)
+	pool := durable.ExecutorPool{Name: "pool", Limit: 1, Workers: []durable.ExecutorWorker{{UID: "w", Node: "n", Addr: "tcp://worker:1234", WorkerLimit: 1, NodeLimit: 1}}}
+	if err := f.store.RegisterExecutorPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := f.store.ClaimExecution(ctx, "test", id, "owner", "pool", []string{"w"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStore, err := f.store.OpenLogStore(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logStore.Close)
+	ack := &lostAppendAck{executorLogStore: logStore}
+	gate := &blockedLogStore{executorLogStore: ack, writing: make(chan struct{}), release: make(chan struct{}), result: make(chan bool, 1)}
+	x, _, _, _ := newAttemptFixture(t)
+	x.store, x.files, x.logs.store = f.store, f.files, gate
+	x.cfg.Executor.ttl = time.Minute
+	x.runner = &noisyRunner{x.runner.(*attemptTestRunner), gate.writing, false}
+	done := make(chan error, 1)
+	go func() { done <- x.execute(ctx, lease, func() {}) }()
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("build waited for log storage")
+	}
+	rec, err := f.store.GetBuild(ctx, id)
+	if err != nil || rec.State != "succeeded" {
+		t.Fatalf("build %v %v", rec, err)
+	}
+	logPath := "/v1/builds/" + id + "/logs"
+	check := func(path, wantStatus, wantBody string) {
+		t.Helper()
+		resp, body, msg := compat.Do(f.client, http.MethodGet, path, nil, nil)
+		if msg != "" || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Buildkit-Log-Status") != wantStatus || string(body) != wantBody {
+			t.Fatalf("GET logs: http=%v msg=%s len=%d status wanted=%s", resp, msg, len(body), wantStatus)
+		}
+	}
+	check(logPath, "partial", "")
+	release()
+	select {
+	case complete := <-gate.result:
+		if !complete {
+			t.Fatal("async log drain failed")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("logs did not catch up")
+	}
+	oneStage := strings.Repeat("x", executorLogChunk*2) + "fake build complete\n"
+	check(logPath, "complete", oneStage+oneStage)
+	check(logPath+"?tail_bytes=6", "complete", "plete\n")
+	if !ack.lost {
+		t.Fatal("lost-ACK path not exercised")
+	}
+}
+
+func TestReapDurableDrainsFullBatchesAndBacksOffWhenIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls atomic.Int32
+		go reapDurable(ctx, "test", func(context.Context) (string, error) {
+			if calls.Add(1) > 130 {
+				return "", nil
+			}
+			return "expired", nil
+		})
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if n := calls.Load(); n != 64 {
+			t.Fatalf("first batch called cleanup %d times", n)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if n := calls.Load(); n != 131 {
+			t.Fatalf("backlog cleanup calls = %d, want 130 files and one empty result", n)
+		}
+		time.Sleep(59 * time.Second)
+		synctest.Wait()
+		if n := calls.Load(); n != 131 {
+			t.Fatalf("idle cleanup ran early: %d calls", n)
+		}
+	})
+}
+
+func TestUnlimitedIntakeDoesNotWaitForWorkerCapacityLock(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	ctx := t.Context()
+	worker := durable.ExecutorWorker{UID: "worker", Node: "node", Addr: "tcp://127.0.0.1:9094", WorkerLimit: 1, NodeLimit: 1}
+	if err := f.store.RegisterExecutorPool(ctx, durable.ExecutorPool{Name: "pool", Limit: 1, Workers: []durable.ExecutorWorker{worker}}); err != nil {
+		t.Fatal(err)
+	}
+	// The session holds the intake lock throughout. Only the worker lock is
+	// released by the rollback below.
+	if _, err := f.admin.Exec(ctx, "SELECT pg_advisory_lock(1204437221,2)"); err != nil {
+		t.Fatal(err)
+	}
+	defer f.admin.Exec(context.Background(), "SELECT pg_advisory_unlock(1204437221,2)")
+	tx, err := f.admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1204437221,3)"); err != nil {
+		t.Fatal(err)
+	}
+	f.client.HTTP.Timeout = 3 * time.Second
+	resp, body, msg := compat.CreateBuild(f.client, compat.MetadataZip("registry.example.test/job:one"), map[string]string{"push": "false"})
+	var task buildTaskView
+	if msg != "" || resp.StatusCode != http.StatusAccepted || json.Unmarshal(body, &task) != nil || task.ID == "" {
+		t.Fatalf("expected durable acceptance while both locks are held: %s %s", msg, body)
+	}
+	claim := func(ctx context.Context) error {
+		_, err := f.store.ClaimExecution(ctx, "test", task.ID, "executor", "pool", []string{worker.UID}, time.Minute)
+		return err
+	}
+	blocked, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := claim(blocked); err == nil || blocked.Err() != context.DeadlineExceeded {
+		t.Fatalf("expected claim to wait for the worker lock, got %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim(ctx); err != nil {
+		t.Fatalf("claim after releasing just the worker lock: %v", err)
+	}
+}
+
+const compatToken = "compat-suite-token"
