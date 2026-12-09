@@ -474,6 +474,18 @@ func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 	renew := time.NewTicker(s.cfg.DurableSyncWaitTTL / 3)
 	defer poll.Stop()
 	defer renew.Stop()
+	// A transient database failure must not cancel a healthy build. Poll and
+	// renewal errors are tolerated for half the sync-wait TTL: the lease stays
+	// valid throughout, so giving up still allows the deferred cleanup to
+	// cancel deterministically instead of racing the reaper after the lease
+	// lapses. A fully stalled database therefore answers within TTL/2.
+	lastGood := time.Now()
+	fatal := func(err error) error {
+		if time.Since(lastGood) <= s.cfg.DurableSyncWaitTTL/2 {
+			return nil
+		}
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -483,8 +495,12 @@ func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 			ok, err := store.RenewHTTPWait(leaseCtx, id, token, s.cfg.DurableSyncWaitTTL)
 			cancel()
 			if err != nil {
-				return durableHTTPError(c, err)
+				if giveup := fatal(err); giveup != nil {
+					return durableHTTPError(c, giveup)
+				}
+				continue
 			}
+			lastGood = time.Now()
 			if ok {
 				continue
 			}
@@ -496,8 +512,12 @@ func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 		rec, err := store.GetBuild(readCtx, scope, id)
 		cancel()
 		if err != nil {
-			return durableBuildError(c, err)
+			if giveup := fatal(err); giveup != nil {
+				return durableBuildError(c, giveup)
+			}
+			continue
 		}
+		lastGood = time.Now()
 		if rec.FinishedAt != nil {
 			complete = true
 			return c.JSON(200, durableView(rec))

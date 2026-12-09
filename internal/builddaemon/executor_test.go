@@ -586,3 +586,38 @@ func TestExecutorReleasesPreparationBeforeSolveCompletes(t *testing.T) {
 	}
 }
 
+// A transient renewal failure must not cancel a healthy build: non-fencing
+// errors retry inside the lease horizon and the build still finishes with
+// Succeeded. Definitive fencing errors (ErrLeaseLost / ErrExecutionCanceled)
+// still stop immediately and are covered separately by
+// TestExecutorDeadlineCancelAndLeaseLoss (P0-6a regression guard).
+func TestExecutorHeartbeatTransientErrorRetries(t *testing.T) {
+	x, l, store, runner := newAttemptFixture(t)
+	x.cfg.Executor.ttl = 2 * time.Second // widen the lease horizon beyond scheduling jitter
+	runner.block = make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- x.execute(context.Background(), l, func() {}) }()
+	select {
+	case <-store.started:
+	case <-time.After(time.Second):
+		t.Fatal("solve never started")
+	}
+	store.heartbeat <- errors.New("pool exhausted") // transient, not a fencing signal
+	select {
+	case err := <-done:
+		t.Fatalf("transient heartbeat error stopped the build: err=%v outcome=%s", err, store.outcome)
+	case <-time.After(800 * time.Millisecond):
+	}
+	close(runner.block)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("build did not complete after transient heartbeat error")
+	}
+	if store.outcome != durable.ExecutionSucceeded {
+		t.Fatalf("outcome = %s, want Succeeded", store.outcome)
+	}
+}

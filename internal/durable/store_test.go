@@ -400,3 +400,25 @@ func TestTaskCommitRequiresConfiguredSynchronousReplicas(t *testing.T) {
 	}
 }
 
+// --db-max-conns must take effect for real: an explicit cap bounds the pool
+// while 0 keeps the pgxpool default (P0-7a).
+func TestOpenCapsMaxConns(t *testing.T) {
+	dsn := testDSN(t)
+	capped, err := Open(context.Background(), dsn, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := capped.pool.Config().MaxConns; got != 3 {
+		capped.Close()
+		t.Fatalf("MaxConns=%d want explicit cap 3", got)
+	}
+	capped.Close()
+	def, err := Open(context.Background(), dsn, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer def.Close()
+	if got := def.pool.Config().MaxConns; got <= 3 {
+		t.Fatalf("default MaxConns=%d must stay above an explicit cap of 3", got)
+	}
+}

@@ -55,6 +55,15 @@ func TestAdmissionSubmitQueuesBuild(t *testing.T) {
 	if got.ID != rec.ID {
 		t.Fatalf("id mismatch: %+v", got)
 	}
+	// Single-build endpoints must honor entry_scope isolation: IDs from other
+	// scopes are unknown, so grey releases sharing one database cannot see,
+	// cancel or rewrite each other's tasks.
+	if _, err := admission.Store.GetBuild(context.Background(), "other-scope", rec.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-scope read must be unknown: %v", err)
+	}
+	if _, err := admission.Store.RequestCancel(context.Background(), "other-scope", rec.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-scope cancel must be unknown: %v", err)
+	}
 	rebuilt := mustFleet(t, mustShard(t, "store-a", local.Shards()[0].Dir()), mustShard(t, "store-b", local.Shards()[1].Dir()))
 	if err := rebuilt.Verify(FileRef{StoreID: got.FileStoreID, Key: got.ObjectKey, Bytes: got.FileBytes, SHA256: got.SHA256}); err != nil {
 		t.Fatal(err)
@@ -186,3 +195,16 @@ func TestDefaultDeadlineRespectsServiceCap(t *testing.T) {
 	}
 }
 
+// Without an explicit timeout_seconds the deadline must follow the service cap
+// like v1, so a queue backlog cannot cancel healthy submissions wholesale
+// (P1-7a regression guard).
+func TestAdmissionDefaultDeadlineFollowsMaxDeadline(t *testing.T) {
+	admission, _ := openAdmission(t)
+	rec, _, err := admission.Submit(context.Background(), SubmitRequest{Zip: strings.NewReader("payload"), ZipBytes: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if span := rec.DeadlineAt.Sub(rec.CreatedAt); span < 29*time.Minute || span > 31*time.Minute {
+		t.Fatalf("default deadline span=%v, want MaxDeadline(30m)±1m", span)
+	}
+}

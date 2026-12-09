@@ -589,3 +589,39 @@ func TestRegistryRetryOnSameBuildAndWorkerCapacity(t *testing.T) {
 	}
 }
 
+// Finishing the log flush before FinishExecution must still seal an 'open'
+// attempt whose lease is valid; otherwise logs stay partial forever
+// (P1-1 regression guard).
+func TestFinishExecutionLogSealsOpenAttemptWithLiveLease(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t, testDSN(t))
+	logs, err := store.OpenLogStore(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	registerExecutors(t, store, 1, executorWorker("worker", "node", 1, 1))
+	id := executorBuild(t, store, "scope", "oci", false, 0)
+	lease := claimExecutor(t, store, "scope", id, "owner", "worker")
+	if err := store.StartSolve(ctx, lease, "oci"); err != nil {
+		t.Fatal(err)
+	}
+	key, err := logs.ReserveExecutionLog(ctx, lease, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := FileRef{StoreID: "logs", Key: key, Bytes: 4, SHA256: strings.Repeat("a", 64)}
+	if err := logs.AppendExecutionLog(ctx, lease, 0, ref); err != nil {
+		t.Fatal(err)
+	}
+	// Seal before FinishExecution: the attempt is still open and its lease is valid.
+	if err := logs.FinishExecutionLog(ctx, lease, true); err != nil {
+		t.Fatalf("seal open attempt: %v", err)
+	}
+	if err := store.FinishExecution(ctx, lease, ExecutionSucceeded, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.HTTPLogStatus(ctx, "scope", id); err != nil || got != "complete" {
+		t.Fatalf("log status=%q err=%v want=complete", got, err)
+	}
+}
