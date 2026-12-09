@@ -141,9 +141,13 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 		req.ImageType = "nydus"
 	}
 	if req.TimeoutSec <= 0 {
-		req.TimeoutSec = 600
+		// The legacy entry never self-times a request that omits timeout_seconds.
+		// Default the deadline to the service cap --durable-max-build-time instead of
+		// a fixed 600 seconds, so a queue backlog cannot cancel a healthy batch wholesale.
 		if a.MaxDeadline > 0 {
-			req.TimeoutSec = min(req.TimeoutSec, int(a.MaxDeadline/time.Second))
+			req.TimeoutSec = int(a.MaxDeadline / time.Second)
+		} else {
+			req.TimeoutSec = 600
 		}
 	}
 	if int64(req.TimeoutSec) > int64(time.Duration(1<<63-1)/time.Second) {

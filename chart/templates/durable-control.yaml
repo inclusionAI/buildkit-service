@@ -12,6 +12,7 @@
 {{- if not $writes }}{{ fail "durableExecution.filestore.shards must contain a writable shard" }}{{ end }}
 {{- if or (lt (int $a.executor.concurrency) 1) (gt (int $a.executor.concurrency) (int $a.poolConcurrency)) }}{{ fail "executor concurrency must be positive and <= durableExecution.poolConcurrency" }}{{ end }}
 {{- if or (lt (int $a.entry.replicas) 0) (lt (int $a.executor.replicas) 0) (lt (int $a.entry.uploadConcurrency) 1) (lt (int $a.filestore.maxConcurrent) 1) }}{{ fail "Durable replicas must be nonnegative and per-Pod concurrency positive" }}{{ end }}
+{{- if and $a.executor.publishRepositories (not $a.executor.dockerConfigSecret) }}{{ fail "durableExecution.executor.dockerConfigSecret is required for push" }}{{ end }}
 {{- $secret := required "durableExecution.secretName is required" $a.secretName }}
 {{- range $role := list "entry" "executor" }}
 {{- $cfg := index $a $role }}
@@ -72,11 +73,13 @@ spec:
             - "--durable-upload-concurrency={{ $cfg.uploadConcurrency }}"
             - "--durable-max-queued-builds=0"
             - "--durable-max-queued-bytes=0"
+            - "--db-max-conns={{ $a.entry.dbMaxConns }}"
             {{- else }}
             - "--executor-pool={{ $a.pool }}"
             - "--executor-concurrency={{ $cfg.concurrency }}"
             - "--executor-lease-ttl=90s"
             - "--executor-drain-timeout=100s"
+            - "--db-max-conns={{ $a.executor.dbMaxConns }}"
             - "--input-budget-bytes={{ $cfg.inputBudgetBytes | int64 }}"
             - "--executor-export-concurrency={{ $cfg.concurrency }}"
             - "--executor-publication-concurrency=32"
@@ -99,10 +102,13 @@ spec:
             - name: BUILDCTL_DAEMON_TOKEN
               valueFrom:
                 secretKeyRef: {name: {{ $secret | quote }}, key: api-token}
+            {{- if $a.executor.dockerConfigSecret }}
+            - {name: DOCKER_CONFIG, value: /registry}
+            {{- end }}
           ports: [{name: http, containerPort: 8080}]
           readinessProbe:
             exec:
-              command: [sh, -ec, 'curl -fsS --max-time 3 -H "Authorization: Bearer ${BUILDCTL_DAEMON_TOKEN}" http://127.0.0.1:8080/v1/intake-ready >/dev/null']
+              command: [sh, -ec, 'curl -fsS --max-time 3 http://127.0.0.1:8080/healthz >/dev/null']
             timeoutSeconds: 4
           lifecycle:
             preStop:
@@ -127,15 +133,15 @@ spec:
           resources: {{ $cfg.resources | toYaml | nindent 12 }}
           volumeMounts:
             - {name: work, mountPath: /data}
-            {{- if and (not $entry) $a.executor.publishRepositories }}
+            {{- if $a.executor.dockerConfigSecret }}
             - {name: registry, mountPath: /registry, readOnly: true}
             {{- end }}
       volumes:
         - {name: work, emptyDir: {}}
-        {{- if and (not $entry) $a.executor.publishRepositories }}
+        {{- if $a.executor.dockerConfigSecret }}
         - name: registry
           secret:
-            secretName: {{ required "durableExecution.executor.dockerConfigSecret required for push" $a.executor.dockerConfigSecret }}
+            secretName: {{ $a.executor.dockerConfigSecret }}
             items: [{key: .dockerconfigjson, path: config.json}]
         {{- end }}
 {{- end }}

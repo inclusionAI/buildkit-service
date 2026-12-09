@@ -120,7 +120,7 @@ func TestExecutorSharedQuotasAcrossProcesses(t *testing.T) {
 		t.Fatalf("open leases=%d, worker distribution=%v", len(leases), usage)
 	}
 	for _, l := range leases {
-		if _, err := a.RequestCancel(ctx, l.Build.ID); err != nil {
+		if _, err := a.RequestCancel(ctx, scope, l.Build.ID); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.StartSolve(ctx, l, "oci"); !errors.Is(err, ErrLeaseLost) {
@@ -176,7 +176,7 @@ func TestExecutorOneOwnerAndSuccessfulRelease(t *testing.T) {
 	if err := a.FinishExecution(ctx, winner, ExecutionSucceeded, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := b.GetBuild(ctx, id)
+	rec, err := b.GetBuild(ctx, "scope", id)
 	if err != nil || rec.State != "succeeded" || rec.StartedAt == nil || rec.FinishedAt == nil || rec.WorkerAddr != winner.Worker.Addr {
 		t.Fatalf("shared final state: %+v %v", rec, err)
 	}
@@ -240,7 +240,7 @@ func TestExecutionRecoveryFenceAndSuspectQuota(t *testing.T) {
 	if err := b.FinishExecution(ctx, second, ExecutionRetry, "worker failed", 0); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := a.GetBuild(ctx, id)
+	rec, err := a.GetBuild(ctx, "scope", id)
 	if err != nil || rec.State != "failed" || rec.FinishedAt == nil {
 		t.Fatalf("retry budget rec=%#v err=%v", rec, err)
 	}
@@ -442,7 +442,7 @@ func TestExecutorInputWaitAndPerStageBudget(t *testing.T) {
 	if err := s.AppendExecutionLog(ctx, l, 0, ref); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RequestCancel(ctx, id); err != nil {
+	if _, err := s.RequestCancel(ctx, "scope", id); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RenewExecution(ctx, l, time.Minute); !errors.Is(err, ErrExecutionCanceled) {
@@ -451,7 +451,7 @@ func TestExecutorInputWaitAndPerStageBudget(t *testing.T) {
 	if err := s.FinishExecution(ctx, l, ExecutionSucceeded, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := s.GetBuild(ctx, id)
+	rec, err := s.GetBuild(ctx, "scope", id)
 	if err != nil || rec.State != "canceled" || rec.WorkerAddr != l.Worker.Addr {
 		t.Fatalf("cancel race: %+v %v", rec, err)
 	}
@@ -470,7 +470,7 @@ func TestAsyncLogDrainAfterWorkerRelease(t *testing.T) {
 	lease := claimExecutor(t, store, "scope", id, "owner", "worker")
 	status := func(want string) {
 		t.Helper()
-		got, err := store.HTTPLogStatus(ctx, id)
+		got, err := store.HTTPLogStatus(ctx, "scope", id)
 		if err != nil || got != want {
 			t.Fatalf("log status=%q err=%v want=%q", got, err, want)
 		}
@@ -516,7 +516,7 @@ func TestAsyncLogDrainAfterWorkerRelease(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	refs, size, err := store.HTTPLogTail(ctx, id, 1024)
+	refs, size, err := store.HTTPLogTail(ctx, "scope", id, 1024)
 	if err != nil || size != 4 || len(refs) != 1 || refs[0] != ref {
 		t.Fatalf("tail=%v size=%d err=%v", refs, size, err)
 	}
@@ -588,3 +588,4 @@ func TestRegistryRetryOnSameBuildAndWorkerCapacity(t *testing.T) {
 		execSQL(t, s, "UPDATE builds SET next_run_at=clock_timestamp() WHERE id=$1", id)
 	}
 }
+

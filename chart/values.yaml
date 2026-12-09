@@ -1333,6 +1333,7 @@ durableExecution:
   entry:
     replicas: 3
     uploadConcurrency: 256
+    dbMaxConns: 10       # PostgreSQL pool connections per entry Pod; 0 keeps the library default.
     resources:
       requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
       limits: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
@@ -1345,10 +1346,11 @@ durableExecution:
     replicas: 3
     concurrency: 448
     inputBudgetBytes: "51539607552"
+    dbMaxConns: 16       # PostgreSQL pool connections per executor Pod; 0 keeps the library default.
     workersConfigMap: ""  # workers.json contains the trusted inventory for this pool.
     publishRepositories: ""
     publishTagPrefix: ""
-    dockerConfigSecret: "" # kubernetes.io/dockerconfigjson
+    dockerConfigSecret: "" # kubernetes.io/dockerconfigjson; mounted on executor (publication) and entry (image checks)
     resources:
       requests: {cpu: "5", memory: 32Gi, ephemeral-storage: 100Gi}
       limits: {cpu: "5", memory: 32Gi, ephemeral-storage: 100Gi}

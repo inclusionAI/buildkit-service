@@ -56,7 +56,7 @@ func testDSN(t *testing.T) string {
 
 func openTestStore(t *testing.T, dsn string) *Store {
 	t.Helper()
-	store, err := Open(context.Background(), dsn)
+	store, err := Open(context.Background(), dsn, 0)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestCommitUploadHappyPath(t *testing.T) {
 	if rec.ID != id || rec.State != "queued" || rec.FileStoreID != "store-a" {
 		t.Fatalf("unexpected build record: %+v", rec)
 	}
-	got, err := store.GetBuild(context.Background(), id)
+	got, err := store.GetBuild(context.Background(), id, id)
 	if err != nil {
 		t.Fatalf("get build: %v", err)
 	}
@@ -169,14 +169,14 @@ func TestCommitUploadHappyPath(t *testing.T) {
 		t.Fatalf("get mismatch: %+v", got)
 	}
 
-	canceled, err := store.RequestCancel(context.Background(), id)
+	canceled, err := store.RequestCancel(context.Background(), id, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if canceled.State != "canceled" || canceled.FinishedAt == nil {
 		t.Fatalf("queued cancel must reach terminal state: %+v", canceled)
 	}
-	again, err := store.RequestCancel(context.Background(), id)
+	again, err := store.RequestCancel(context.Background(), id, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestWindowUploadInterrupted(t *testing.T) {
 	if _, err := store.CommitUpload(context.Background(), UploadCommit{BuildID: id}); !errors.Is(err, ErrUploadGone) {
 		t.Fatalf("late commit must be rejected, got %v", err)
 	}
-	if _, err := store.GetBuild(context.Background(), id); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetBuild(context.Background(), "", id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("interrupted upload must not produce a build: %v", err)
 	}
 }
@@ -315,7 +315,7 @@ func TestWindowFileWrittenThenCommitInterrupted(t *testing.T) {
 	if err := store.AckReapedUploads(context.Background(), []string{id}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.GetBuild(context.Background(), id); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetBuild(context.Background(), "", id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("uncommitted upload must never surface as a build: %v", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestWindowCommitThenRestart(t *testing.T) {
 	restarted := openTestStore(t, dsn)
 	defer restarted.Close()
 
-	got, err := restarted.GetBuild(context.Background(), id)
+	got, err := restarted.GetBuild(context.Background(), "compat-test", id)
 	if err != nil {
 		t.Fatalf("get after restart: %v", err)
 	}
@@ -358,7 +358,7 @@ func TestWindowCommitThenRestart(t *testing.T) {
 
 func TestGetBuildUnknownID(t *testing.T) {
 	store := openTestStore(t, testDSN(t))
-	if _, err := store.GetBuild(context.Background(), "ffffffffffffffffffffffffffffffff"); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetBuild(context.Background(), "compat-test", "ffffffffffffffffffffffffffffffff"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
@@ -370,7 +370,7 @@ func TestConcurrentFirstMigration(t *testing.T) {
 	for i := 0; i < cap(results); i++ {
 		go func() {
 			<-start
-			st, err := Open(context.Background(), dsn)
+			st, err := Open(context.Background(), dsn, 0)
 			if st != nil {
 				st.Close()
 			}
@@ -395,7 +395,8 @@ func TestTaskCommitRequiresConfiguredSynchronousReplicas(t *testing.T) {
 	if _, err := s.CommitUpload(ctx, c); err == nil {
 		t.Fatal("commit accepted without required replicas")
 	}
-	if _, err := s.GetBuild(ctx, id); !errors.Is(err, ErrNotFound) {
+	if _, err := s.GetBuild(ctx, "compat-test", id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unaccepted task is visible: %v", err)
 	}
 }
+

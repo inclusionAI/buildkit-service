@@ -41,6 +41,7 @@ func newDaemonApp(run daemonRunner) *cli.App {
 			&cli.DurationFlag{Name: "durable-upload-timeout", Value: 15 * time.Minute, Usage: "maximum wall clock for receiving a durable multipart request body"},
 			&cli.IntFlag{Name: "durable-min-sync-replicas", Usage: "minimum synchronously flushed PostgreSQL standbys required for durable intake"},
 			&cli.IntFlag{Name: "durable-upload-concurrency", Value: 8, Usage: "maximum uploads being received by this durable entry"},
+			&cli.IntFlag{Name: "db-max-conns", Usage: "maximum PostgreSQL pool connections per process; 0 keeps the library default"},
 			&cli.Int64Flag{Name: "input-budget-bytes", Usage: "input disk budget in bytes"},
 			&cli.StringFlag{Name: "listen", Value: defaults.Listen, Usage: "HTTP listen address"},
 			&cli.StringFlag{Name: "buildkitd-addr", Value: defaults.BuildkitdAddrs, Usage: "comma-separated buildkitd addresses"},
@@ -134,5 +135,7 @@ func configFromCLI(c *cli.Context) builddaemon.Config {
 		cfg.DurableUploads = c.Int("durable-upload-concurrency")
 		cfg.InputBudget = c.Int64("input-budget-bytes")
 	}
+	// The pool cap applies to both durable roles; the base daemon ignores it.
+	cfg.DurableDBMaxConns = c.Int("db-max-conns")
 	return cfg
 }

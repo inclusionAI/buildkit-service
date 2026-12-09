@@ -29,14 +29,21 @@ func authorizeLogWrite(ctx context.Context, tx pgx.Tx, l *ExecutionLease) error 
 	return err
 }
 
-// A missing acknowledgment (including a process crash) always leaves logs partial to readers.
+// FinishExecutionLog seals the attempt log. It can arrive before FinishExecution
+// (the log pipeline flushes asynchronously), so besides 'draining' it also
+// accepts an 'open' attempt whose lease is still valid; a lease-expired or
+// recovery-taken-over previous writer still cannot seal and readers keep a
+// partial log to tell the difference.
 func (s *Store) FinishExecutionLog(ctx context.Context, l *ExecutionLease, complete bool) error {
 	state := "partial"
 	if complete {
 		state = "complete"
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE execution_attempts SET log_state=$4
-		WHERE build_id=$1 AND generation=$2 AND owner=$3 AND log_state IN ('draining',$4)`,
+	tag, err := s.pool.Exec(ctx, `UPDATE execution_attempts a SET log_state=$4
+		WHERE a.build_id=$1 AND a.generation=$2 AND a.owner=$3
+		AND (a.log_state='draining' OR a.log_state=$4 OR (a.log_state='open' AND EXISTS (
+			SELECT 1 FROM builds b WHERE b.id=a.build_id AND b.execution_generation=a.generation
+			AND b.execution_owner=a.owner AND b.lease_until>clock_timestamp() AND b.cancel_requested_at IS NULL)))`,
 		l.Build.ID, l.Generation, l.Owner, state)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrLeaseLost

@@ -58,7 +58,7 @@ func TestPublicationHandoffAndQuarantine(t *testing.T) {
 	}
 	first := build("both")
 	p := pick(first)
-	row, err := s.RequestCancel(ctx, first)
+	row, err := s.RequestCancel(ctx, scope, first)
 	if err != nil || row.CancelRequested != nil || row.State != "running" {
 		t.Fatalf("cancel after selection: %+v %v", row, err)
 	}
@@ -96,7 +96,7 @@ func TestPublicationHandoffAndQuarantine(t *testing.T) {
 	if ok, err := s.AdvancePublication(ctx, p, true); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	row, err = s.GetBuild(ctx, first)
+	row, err = s.GetBuild(ctx, scope, first)
 	if err != nil || row.State != "succeeded" {
 		t.Fatal(row, err)
 	}
@@ -112,14 +112,14 @@ func TestPublicationHandoffAndQuarantine(t *testing.T) {
 	if ok, err := s.AdvancePublication(ctx, p, false); err != nil || ok {
 		t.Fatal("deadline allowed another PUT", ok, err)
 	}
-	row, err = s.GetBuild(ctx, second)
+	row, err = s.GetBuild(ctx, scope, second)
 	if err != nil || row.State != "running" {
 		t.Fatal("premature terminal state", row, err)
 	}
 	if ok, err := s.AdvancePublication(ctx, p, true); err != nil || !ok {
 		t.Fatal("digest confirmation in grace window", ok, err)
 	}
-	row, err = s.GetBuild(ctx, second)
+	row, err = s.GetBuild(ctx, scope, second)
 	if err != nil || row.State != "succeeded" {
 		t.Fatal("confirmed delivery did not reach the waiting caller", row, err)
 	}
@@ -132,7 +132,7 @@ func TestPublicationHandoffAndQuarantine(t *testing.T) {
 	if _, err = s.NextPublication(ctx, scope); !errors.Is(err, ErrNoExecution) {
 		t.Fatal(err)
 	}
-	row, err = s.GetBuild(ctx, second)
+	row, err = s.GetBuild(ctx, scope, second)
 	if err != nil || row.State != "failed" || !strings.Contains(row.Error, "quarantined") {
 		t.Fatal(row, err)
 	}
@@ -178,7 +178,7 @@ func TestAdoptOnlyCurrentOrphanedAttempt(t *testing.T) {
 	if err = s.RecoverPush(ctx, p, nil); err != nil {
 		t.Fatal(err)
 	}
-	row, err := s.GetBuild(ctx, id)
+	row, err := s.GetBuild(ctx, "adopt", id)
 	if err != nil || row.State != "running" {
 		t.Fatal(row, err)
 	}
@@ -243,7 +243,7 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 			}
 			expect := func(state string) {
 				t.Helper()
-				b, err := s.GetBuild(ctx, id)
+				b, err := s.GetBuild(ctx, "scope", id)
 				if err != nil || b.State != state {
 					t.Fatal(b, err)
 				}
@@ -277,7 +277,7 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 				}
 				if retry == 0 {
 					expect("failed")
-					b, _ := s.GetBuild(ctx, id)
+					b, _ := s.GetBuild(ctx, "scope", id)
 					if b.Error != "oci export: "+ExportRegistryAuthTLS {
 						t.Fatal(b.Error)
 					}
@@ -309,7 +309,7 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 				if _, err := s.ReapExecutions(ctx, "scope", 1); err != nil {
 					t.Fatal(err)
 				}
-				b, err := s.GetBuild(ctx, id)
+				b, err := s.GetBuild(ctx, "scope", id)
 				if err != nil || b.State != "canceled" || !strings.Contains(b.Error, ExportRegistryAuthTLS) {
 					t.Fatal(b, err)
 				}
@@ -379,7 +379,7 @@ func TestDirectPublicationFencesGenerationAndRecoversSending(t *testing.T) {
 	if ok, err := s.AdvancePublication(ctx, nydus, true); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	row, err := s.GetBuild(ctx, first.Build.ID)
+	row, err := s.GetBuild(ctx, scope, first.Build.ID)
 	if err != nil || row.State != "succeeded" {
 		t.Fatal(row, err)
 	}

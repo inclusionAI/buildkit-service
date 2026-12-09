@@ -42,6 +42,7 @@ type Config struct {
 	DurableEntry           bool
 	DurableScope           string
 	DurableUploads         int
+	DurableDBMaxConns      int
 	InputBudget            int64
 
 	Listen             string

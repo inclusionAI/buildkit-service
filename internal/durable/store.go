@@ -91,9 +91,17 @@ type Store struct {
 	pool    *pgxpool.Pool
 }
 
-// Open 建立 PostgreSQL 连接池并前向迁移到最新 schema。
-func Open(ctx context.Context, dsn string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+// Open 建立 PostgreSQL 连接池并前向迁移到最新 schema。maxConns>0 时显式限制
+// 单进程连接数；0 表示沿用 pgxpool 默认（按宿主机核数增长，容易压垮共享实例）。
+func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse pool config: %w", err)
+	}
+	if maxConns > 0 {
+		poolCfg.MaxConns = maxConns
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("open pool: %w", err)
 	}
@@ -245,8 +253,10 @@ func scanBuild(row pgx.Row) (*BuildRecord, error) {
 	return &rec, err
 }
 
-func (s *Store) GetBuild(ctx context.Context, id string) (*BuildRecord, error) {
-	rec, err := scanBuild(s.pool.QueryRow(ctx, selectBuild+" AND id = $1", id))
+// GetBuild 读取本接入范围内的单个任务；跨 scope 的 ID 一律视为未知，
+// 防止灰度/多租户共库时串环境读写。
+func (s *Store) GetBuild(ctx context.Context, entryScope, id string) (*BuildRecord, error) {
+	rec, err := scanBuild(s.pool.QueryRow(ctx, selectBuild+" AND entry_scope=$1 AND id = $2", entryScope, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -288,11 +298,11 @@ func (s *Store) VisitBuilds(ctx context.Context, scope string, visit func(*Build
 
 // RequestCancel 排队任务立即置取消终态；运行中任务登记取消意图（T04 由
 // 租约持有者消费）。重复取消读取当前视图；未知 ID 返回 ErrNotFound。
-func (s *Store) RequestCancel(ctx context.Context, id string) (*BuildRecord, error) {
+func (s *Store) RequestCancel(ctx context.Context, entryScope, id string) (*BuildRecord, error) {
 	rec, err := scanBuild(s.pool.QueryRow(ctx, `UPDATE builds SET `+cancelActiveSet+
-		` WHERE id=$1 AND state IN ('queued','running') RETURNING `+buildColumns, id))
+		` WHERE entry_scope=$1 AND id=$2 AND state IN ('queued','running') RETURNING `+buildColumns, entryScope, id))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.GetBuild(ctx, id)
+		return s.GetBuild(ctx, entryScope, id)
 	}
 	if err != nil {
 		return nil, err

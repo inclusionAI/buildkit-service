@@ -74,7 +74,7 @@ func openDurableEntry(ctx context.Context, cfg Config) (*durableEntry, error) {
 		return nil, errors.New("durable entry requires authentication, scope, and positive upload concurrency")
 	}
 
-	store, files, err := openDurableServices(ctx)
+	store, files, err := openDurableServices(ctx, int32(cfg.DurableDBMaxConns))
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func openDurableEntry(ctx context.Context, cfg Config) (*durableEntry, error) {
 	return entry, nil
 }
 
-func openDurableServices(ctx context.Context) (*durable.Store, *durable.RemoteFleet, error) {
+func openDurableServices(ctx context.Context, maxConns int32) (*durable.Store, *durable.RemoteFleet, error) {
 	dsn := os.Getenv("BUILDCTL_DURABLE_DATABASE_URL")
 	if dsn == "" {
 		return nil, nil, errors.New("BUILDCTL_DURABLE_DATABASE_URL is required")
@@ -113,7 +113,7 @@ func openDurableServices(ctx context.Context) (*durable.Store, *durable.RemoteFl
 	if err != nil {
 		return nil, nil, err
 	}
-	store, err := durable.Open(ctx, dsn)
+	store, err := durable.Open(ctx, dsn, maxConns)
 	return store, files, err
 }
 
@@ -458,6 +458,7 @@ func durableView(rec *durable.BuildRecord) buildTaskView {
 func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 	ctx := c.Request().Context()
 	store := s.durable.admission.Store
+	scope := s.durable.admission.EntryScope
 	complete := false
 	defer func() {
 		if complete {
@@ -492,7 +493,7 @@ func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 		case <-poll.C:
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		rec, err := store.GetBuild(readCtx, id)
+		rec, err := store.GetBuild(readCtx, scope, id)
 		cancel()
 		if err != nil {
 			return durableBuildError(c, err)
@@ -531,14 +532,14 @@ func reapHTTPWaits(ctx context.Context, store *durable.Store, ttl time.Duration)
 }
 
 func (s *buildServer) durableGet(c echo.Context) error {
-	rec, err := s.durable.admission.Store.GetBuild(c.Request().Context(), c.Param("id"))
+	rec, err := s.durable.admission.Store.GetBuild(c.Request().Context(), s.durable.admission.EntryScope, c.Param("id"))
 	if err != nil {
 		return durableBuildError(c, err)
 	}
 	return c.JSON(200, durableView(rec))
 }
 func (s *buildServer) durableCancel(c echo.Context) error {
-	rec, err := s.durable.admission.Store.RequestCancel(c.Request().Context(), c.Param("id"))
+	rec, err := s.durable.admission.Store.RequestCancel(c.Request().Context(), s.durable.admission.EntryScope, c.Param("id"))
 	if err != nil {
 		return durableBuildError(c, err)
 	}
@@ -575,7 +576,7 @@ func (s *buildServer) durableList(c echo.Context) error {
 func (s *buildServer) durableLogs(c echo.Context) error {
 	ctx, id := c.Request().Context(), c.Param("id")
 	d := s.durable
-	status, err := d.admission.Store.HTTPLogStatus(ctx, id)
+	status, err := d.admission.Store.HTTPLogStatus(ctx, d.admission.EntryScope, id)
 	if err != nil {
 		return durableBuildError(c, err)
 	}
@@ -590,7 +591,7 @@ func (s *buildServer) durableLogs(c echo.Context) error {
 	if limit > durableMaxLogTail {
 		return durableHTTPError(c, badInput("tail_bytes exceeds configured limit"))
 	}
-	parts, total, err := d.admission.Store.HTTPLogTail(ctx, id, limit)
+	parts, total, err := d.admission.Store.HTTPLogTail(ctx, d.admission.EntryScope, id, limit)
 	if err != nil {
 		return durableHTTPError(c, err)
 	}

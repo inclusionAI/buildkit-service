@@ -66,6 +66,7 @@ func TestDaemonCLIMapsExplicitFlags(t *testing.T) {
 		"--tlscert=cert.pem",
 		"--tlskey=key.pem",
 		"--tlsdir=tls",
+		"--db-max-conns=17",
 		"--tlsservername=worker.example",
 	}
 	if err := app.Run(args); err != nil {
@@ -95,6 +96,7 @@ func TestDaemonCLIMapsExplicitFlags(t *testing.T) {
 		RegistryTimeout:    9 * time.Second,
 		RegistryRules:      "registry.example=registry.example",
 		RegistryChecks:     10,
+		DurableDBMaxConns:  17,
 		TLS: builddaemon.TLSConfig{
 			CACert:     "ca.pem",
 			Cert:       "cert.pem",
@@ -119,6 +121,7 @@ func TestDaemonCLIHelpText(t *testing.T) {
 		"durable-upload-timeout":           "maximum wall clock for receiving a durable multipart request body",
 		"durable-min-sync-replicas":        "minimum synchronously flushed PostgreSQL standbys required for durable intake",
 		"durable-upload-concurrency":       "maximum uploads being received by this durable entry",
+		"db-max-conns":                     "maximum PostgreSQL pool connections per process; 0 keeps the library default",
 		"input-budget-bytes":               "input disk budget in bytes",
 		"durable-executor":                 "run a leased BuildKit executor instead of an HTTP service",
 		"executor-publish-repository":      "comma-separated exact repositories allowed for push",

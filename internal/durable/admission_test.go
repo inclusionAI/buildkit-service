@@ -48,7 +48,7 @@ func TestAdmissionSubmitQueuesBuild(t *testing.T) {
 		t.Fatalf("file reference drifted from the committed build: %+v", ref)
 	}
 	// 202 原语等价于对外可查询：原 ID 立即可查且输入可恢复读取。
-	got, err := admission.Store.GetBuild(context.Background(), rec.ID)
+	got, err := admission.Store.GetBuild(context.Background(), "compat-test", rec.ID)
 	if err != nil {
 		t.Fatalf("get submitted build: %v", err)
 	}
@@ -185,3 +185,4 @@ func TestDefaultDeadlineRespectsServiceCap(t *testing.T) {
 		t.Fatalf("deadline = %v", duration)
 	}
 }
+

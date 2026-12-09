@@ -62,7 +62,7 @@ func newDurableHTTPFixture(t *testing.T) durableHTTPFixture {
 	} else {
 		dsn += " search_path=" + schema
 	}
-	store, err := durable.Open(ctx, dsn)
+	store, err := durable.Open(ctx, dsn, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestDurableHTTPLogsCatchUpAfterTerminal(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("build waited for log storage")
 	}
-	rec, err := f.store.GetBuild(ctx, id)
+	rec, err := f.store.GetBuild(ctx, "test", id)
 	if err != nil || rec.State != "succeeded" {
 		t.Fatalf("build %v %v", rec, err)
 	}

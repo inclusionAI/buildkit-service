@@ -46,7 +46,7 @@ func TestQueueBudgetAcrossIntakeServers(t *testing.T) {
 	if _, err := submit("x"); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("two queued builds should fill count: %v", err)
 	}
-	if _, err := other.Store.RequestCancel(ctx, firstRecord.ID); err != nil {
+	if _, err := other.Store.RequestCancel(ctx, first.EntryScope, firstRecord.ID); err != nil {
 		t.Fatal(err)
 	}
 	// Cancel releases queue capacity immediately, even while ZIP is retained.
@@ -161,7 +161,7 @@ func TestTerminalRetentionRecoversCleanupAfterCrash(t *testing.T) {
 	if _, err := a.Store.pool.Exec(ctx, `INSERT INTO build_log_chunks VALUES($1,1,1,$2,$3,$4,$5)`, task.ID, logRef.StoreID, logRef.Key, logRef.Bytes, logRef.SHA256); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Store.RequestCancel(ctx, task.ID); err != nil {
+	if _, err := a.Store.RequestCancel(ctx, a.EntryScope, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	if id, err := a.GCOne(ctx); id != "" || err != nil {
@@ -170,7 +170,7 @@ func TestTerminalRetentionRecoversCleanupAfterCrash(t *testing.T) {
 	if _, err := a.Store.pool.Exec(ctx, "UPDATE builds SET finished_at=now()-interval '2 hours' WHERE id=$1", task.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Store.GetBuild(ctx, task.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := a.Store.GetBuild(ctx, a.EntryScope, task.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expired task still visible: %v", err)
 	}
 	if rows, err := a.Store.ListBuilds(ctx, a.EntryScope, 10); err != nil || len(rows) != 0 {
@@ -231,7 +231,7 @@ func TestUnclaimedDeadlineReleasesQueue(t *testing.T) {
 	if err := a.Store.QueueReady(ctx, 1, 0); err != nil {
 		t.Fatalf("did not release queue: %v", err)
 	}
-	rec, err := a.Store.GetBuild(ctx, task.ID)
+	rec, err := a.Store.GetBuild(ctx, a.EntryScope, task.ID)
 	if err != nil || rec.State != "canceled" || rec.Error != "context deadline exceeded" {
 		t.Fatalf("timeout record: %+v %v", rec, err)
 	}
@@ -261,7 +261,7 @@ func TestSucceededInputRemovedBeforeStateAndLogs(t *testing.T) {
 	if err := files.Verify(input); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected deleted input: %v", err)
 	}
-	if _, err := a.Store.GetBuild(ctx, task.ID); err != nil {
+	if _, err := a.Store.GetBuild(ctx, a.EntryScope, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := files.Verify(logRef); err != nil {

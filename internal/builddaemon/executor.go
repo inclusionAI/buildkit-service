@@ -131,7 +131,7 @@ func runDurableExecutor(ctx context.Context, cfg Config) error {
 	defer lock.Close()
 	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	store, files, err := openDurableServices(startup)
+	store, files, err := openDurableServices(startup, int32(cfg.DurableDBMaxConns))
 	if err != nil {
 		return err
 	}
@@ -387,14 +387,27 @@ func (x *buildExecutor) execute(parent context.Context, l *durable.ExecutionLeas
 	renewed := make(chan struct{})
 	go func() {
 		defer close(renewed)
-		for waitRetryInterval(heartbeat, x.cfg.Executor.ttl/3) {
-			op, cancel := context.WithTimeout(heartbeat, min(x.cfg.Executor.ttl/3, 5*time.Second))
+		interval := x.cfg.Executor.ttl / 3
+		// A transient renewal failure must not kill a healthy build while the
+		// lease may still be alive. Keep retrying inside the lease horizon;
+		// once it lapses the lease is certainly lost and recovery takes over.
+		horizon := time.Now().Add(x.cfg.Executor.ttl)
+		for waitRetryInterval(heartbeat, interval) {
+			op, cancel := context.WithTimeout(heartbeat, min(interval, 5*time.Second))
 			err := x.store.RenewExecution(op, l, x.cfg.Executor.ttl)
 			cancel()
-			if err != nil {
-				if heartbeat.Err() == nil {
-					stop(fmt.Errorf("renew lease: %w", err))
-				}
+			if err == nil {
+				horizon = time.Now().Add(x.cfg.Executor.ttl)
+				continue
+			}
+			if heartbeat.Err() != nil {
+				return
+			}
+			// Definitive fencing signals stop immediately; other errors are
+			// retried inside the lease horizon so a transient database blip
+			// does not kill a healthy build whose lease may still be alive.
+			if errors.Is(err, durable.ErrLeaseLost) || errors.Is(err, durable.ErrExecutionCanceled) || time.Now().After(horizon) {
+				stop(fmt.Errorf("renew lease: %w", err))
 				return
 			}
 		}

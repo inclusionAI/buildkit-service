@@ -44,7 +44,7 @@ func TestHTTPWaitExpiryFencesOwnerAndPreservesExecutorResult(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := store.GetBuild(ctx, record.ID)
+		got, err := store.GetBuild(ctx, "compat-test", record.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

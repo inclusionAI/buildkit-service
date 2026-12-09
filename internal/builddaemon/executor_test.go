@@ -585,3 +585,4 @@ func TestExecutorReleasesPreparationBeforeSolveCompletes(t *testing.T) {
 		t.Fatal("Solve did not stop")
 	}
 }
+
