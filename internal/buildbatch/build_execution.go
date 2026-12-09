@@ -135,7 +135,9 @@ func executeBuild(ctx context.Context, spec buildSpec, addr *buildkitAddr, opts 
 	args := buildCommandArgs(spec, addr)
 
 	cmd := exec.CommandContext(buildCtx, "buildctl", args...)
-	cmd.Env = telemetry.TraceEnvironment(buildCtx, os.Environ())
+	// buildctl delegates spans to buildkitd. An additional direct exporter can
+	// time out during buildctl's short shutdown after the image is already pushed.
+	cmd.Env = append(telemetry.TraceEnvironment(buildCtx, os.Environ()), "OTEL_TRACES_EXPORTER=none")
 	output, outputErr := newBuildOutputCapture()
 	if outputErr != nil {
 		return resultEntry{
