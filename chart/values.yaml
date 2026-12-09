@@ -1325,20 +1325,24 @@ adx:
   scope: adx
   defaultMode: default_mode
   pool: adx
-  poolConcurrency: 448
+  # Label and taint the dedicated control-plane nodes with this key/value.
+  nodeSelector: {buildkit-service.io/pool: control-plane}
+  tolerations:
+    - {key: buildkit-service.io/pool, operator: Equal, value: control-plane, effect: NoSchedule}
+  poolConcurrency: 1344
   entry:
-    replicas: 2
+    replicas: 3
     uploadConcurrency: 256
     resources:
-      requests: {cpu: "1", memory: 2Gi}
-      limits: {cpu: "1", memory: 2Gi}
+      requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
+      limits: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
     hpa:
       enabled: false
-      minReplicas: 2
+      minReplicas: 3
       maxReplicas: 8
-      targetCPUUtilizationPercentage: 75
+      targetCPUUtilizationPercentage: 60
   executor:
-    replicas: 1
+    replicas: 3
     concurrency: 448
     inputBudgetBytes: "51539607552"
     workersConfigMap: ""  # workers.json contains the trusted inventory for this pool.
@@ -1346,17 +1350,18 @@ adx:
     publishTagPrefix: ""
     dockerConfigSecret: "" # kubernetes.io/dockerconfigjson
     resources:
-      requests: {cpu: 2500m, memory: 16Gi}
-      limits: {cpu: 2500m, memory: 16Gi}
+      requests: {cpu: "5", memory: 32Gi, ephemeral-storage: 100Gi}
+      limits: {cpu: "5", memory: 32Gi, ephemeral-storage: 100Gi}
   filestore:
-    size: 900Gi
+    size: 500Gi
     storageClassName: null # null selects the cluster default; "" disables dynamic provisioning.
     maxConcurrent: 64
     resources:
-      requests: {cpu: "1", memory: 2Gi}
-      limits: {cpu: "1", memory: 2Gi}
+      requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
+      limits: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
     # Each stable ID creates one Pod, one Service and one RWO PVC.
     # Per-shard overrides: size, storageClassName, writable.
     shards:
       - id: a
       - id: b
+      - id: c

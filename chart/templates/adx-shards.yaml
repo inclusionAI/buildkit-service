@@ -49,6 +49,12 @@ spec:
     metadata:
       labels: {{ $selector | toJson }}
     spec:
+      {{- with $a.nodeSelector }}
+      nodeSelector: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations: {{ . | toYaml | nindent 8 }}
+      {{- end }}
       {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
       imagePullSecrets: {{ . | nindent 8 }}
       {{- end }}

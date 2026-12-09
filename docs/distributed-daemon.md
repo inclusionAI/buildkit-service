@@ -10,6 +10,8 @@ Build the repository's service image and set both `adx.daemonImage` and `adx.fil
 
 Configure `adx.executor.publishRepositories`, `publishTagPrefix`, `dockerConfigSecret` and registry host rules before enabling push traffic. Reserve the tag prefix for this pool. Without a publisher, use `push=false`. Point build clients at the release's `<release>-adx-entry:8080` Service, using the API token.
 
+The default distributed profile targets a ten-minute burst of 1,707 submissions per minute. The chart reserves the configured CPU, memory and ephemeral-storage limits as requests on dedicated control-plane nodes. Label those nodes with `buildkit-service.io/pool=control-plane` and apply the matching `NoSchedule` taint before enabling the profile, or supply the corresponding `adx.nodeSelector` and `adx.tolerations` for an existing dedicated pool. PostgreSQL is provisioned externally; budget 4 CPUs, 16 GiB of memory and a 200 GiB SSD volume for the primary. The 80% per-shard storage target is an operational monitoring threshold. Existing larger PVCs require an explicit data migration to use smaller volumes.
+
 Scale entry and executor replicas independently. The entry HPA uses CPU requests and takes ownership of the replica count when enabled. Executor concurrency is per process and bounded by the shared pool and worker limits. Each stable filestore shard ID maps to one RWO PVC. Add a shard to increase capacity. Mark a shard non-writable to stop new uploads while retaining reads. Removing a shard that still owns referenced files makes those inputs or logs unavailable.
 
 To exercise database integration tests, set `DURABLE_TEST_DATABASE` to a disposable PostgreSQL database and run `go test ./internal/durable ./internal/builddaemon`.
