@@ -179,7 +179,7 @@ func TestTerminalRetentionRecoversCleanupAfterCrash(t *testing.T) {
 
 	// Local metadata retirement and both object references must survive loss
 	// of the collector before it attempts any remote deletion.
-	if id, err := a.Store.retireOne(ctx); id != task.ID || err != nil {
+	if id, err := a.Store.retireOne(ctx, a.EntryScope); id != task.ID || err != nil {
 		t.Fatalf("retire: %q %v", id, err)
 	}
 	restarted := *a
@@ -253,6 +253,15 @@ func TestSucceededInputRemovedBeforeStateAndLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := a.Store.pool.Exec(ctx, "UPDATE builds SET state='succeeded',finished_at=now() WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	other := *a
+	other.EntryScope = "other-fleet"
+	other.Fleet = mustFleet(t, mustShard(t, input.StoreID, t.TempDir()))
+	if id, err := other.GCOne(ctx); err != nil || id != "" {
+		t.Fatalf("foreign fleet claimed deletion: id=%s err=%v", id, err)
+	}
+	if err := files.Verify(input); err != nil {
 		t.Fatal(err)
 	}
 	if id, err := a.GCOne(ctx); id != task.ID || err != nil {

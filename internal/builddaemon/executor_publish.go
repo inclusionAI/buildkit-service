@@ -152,11 +152,13 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	send, err := x.store.AdvancePublication(writeCtx, p, false)
-	if err != nil || !send {
-		return false, err
-	}
-	if err = x.publication.promoteManifest(writeCtx, src, dst, expected); err != nil {
+	var armed bool
+	err = x.publication.promoteManifest(writeCtx, src, dst, expected, func() (bool, error) {
+		var armErr error
+		armed, armErr = x.store.AdvancePublication(writeCtx, p, false)
+		return armed, armErr
+	})
+	if err != nil || !armed {
 		return false, err
 	}
 	p.Phase = "sending"

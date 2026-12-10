@@ -391,6 +391,9 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 		if err != nil {
 			return badInput(err.Error())
 		}
+		if req.Push && s.cfg.Executor.repository == "" {
+			return badInput("push is disabled for this build service")
+		}
 		// Routing-enabled modes are accepted: the executor derives the same v1
 		// source-context digest from the extracted tree and pins the target
 		// before any Solve (routeBuild); the entry never extracts the archive.

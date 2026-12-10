@@ -91,6 +91,7 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 		BuildID:         buildID,
 		ObjectKey:       key,
 		ReservedBytes:   charge,
+		EntryScope:      a.EntryScope,
 		MaxQueuedBuilds: a.MaxQueuedBuilds,
 		MaxQueuedBytes:  a.MaxQueuedBytes,
 		Image:           req.Image,
@@ -197,7 +198,7 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 // ReapOne is one reaper step: claim an expired reservation, delete the object under its key on every
 // instance and clear the rows. A missing file still clears rows, and a repeated call is safe.
 func (a *Admission) ReapOne(ctx context.Context) (string, error) {
-	items, err := a.Store.ReapExpiredUploads(ctx, 1)
+	items, err := a.Store.ReapExpiredUploads(ctx, a.EntryScope, 1)
 	if err != nil {
 		return "", err
 	}

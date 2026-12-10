@@ -72,10 +72,10 @@ func (s *Store) ReserveExecutionLog(ctx context.Context, l *ExecutionLease, seq 
 			return err
 		}
 		key = uploadObjectKey(id, expiry)
-		_, err := tx.Exec(ctx, `INSERT INTO uploads(build_id,state,file_store_id,object_key,reserved_bytes,reserved_at,expires_at,log_build_id,log_generation,log_seq)
-			VALUES($1,'staging','',$2,0,clock_timestamp(),$3,$4,$5,$6)
+		_, err := tx.Exec(ctx, `INSERT INTO uploads(build_id,state,file_store_id,object_key,reserved_bytes,reserved_at,expires_at,log_build_id,log_generation,log_seq,file_scope)
+			VALUES($1,'staging','',$2,0,clock_timestamp(),$3,$4,$5,$6,$7)
 			ON CONFLICT(log_build_id,log_generation,log_seq) WHERE log_build_id IS NOT NULL DO NOTHING`,
-			"log-"+id, key, expiry, l.Build.ID, l.Generation, seq)
+			"log-"+id, key, expiry, l.Build.ID, l.Generation, seq, l.Build.EntryScope)
 		if err != nil {
 			return err
 		}

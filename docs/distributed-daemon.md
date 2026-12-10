@@ -26,3 +26,17 @@ To provision PostgreSQL through CloudNativePG, install the operator and CRDs, en
 The entry stays ready for reads at `/healthz` while upload slots are full. Use `/v1/intake-ready` to check admission capacity. Set `durableExecution.entry.maxQueuedBuilds` and `maxQueuedBytes` to bound the shared queue. Both default to zero. Slow list clients release the database connection between pages while receiving the v1 JSON array.
 
 With routed modes, configure `durableExecution.modes` and `durableExecution.routingTargets`. The executor hashes the extracted source context and persists the target before starting a Solve. Replacement executors reuse the recorded target.
+
+### Worker replacement and quota recovery
+
+Register the updated inventory under the same pool. A running attempt keeps the address and node IP it claimed. After an address change, the new endpoint accepts claims when the old lease and outstanding Solve reservations have drained. Lowering a limit blocks new claims until current usage fits.
+
+Use a distinct, immutable UID for each worker instance. If an executor disappears between recording a Solve and sending it, an empty worker history leaves the slot reserved. When an operator has confirmed the original instance was permanently destroyed and cannot run that Solve, record its UID with the parameterized statement `INSERT INTO executor_retired_workers(uid) VALUES ($1) ON CONFLICT DO NOTHING`. This permanently fences the UID from new claims. Each scope's reaper then releases its suspect reservations on that worker. Removing a worker from inventory or waiting for a build deadline alone cannot establish retirement.
+
+### Storage ownership and retention
+
+Use a stable, unique entry scope per storage fleet. Upload reservations and file GC rows carry that scope even when two fleets reuse a shard ID. Before running multiple fleets on an upgraded database, drain all entries running the old unscoped collector. Historical rows whose owner cannot be inferred are retained for manual reconciliation.
+
+Reserve `durable-*` tags for private attempts. Configure the registry to unlink only expired attempt tags, and keep final tags outside that prefix. The retention period must cover the maximum build deadline plus the publication reconciliation and outage recovery windows. Exempt every attempt still needed by an active or uncertain publication. A registry without tag-only unlink or a way to protect those references must retain them. Digest deletion can remove a final tag's manifest and must never be used to expire an attempt. Run `REGISTRY_TEST_URL=<disposable-registry> bash scripts/test-registry-attempt-retention.sh` to verify the registry can unlink an attempt tag while preserving its final tag and shared digest.
+
+When publication is disabled for the scope, a create request with omitted or true `push` returns HTTP 400. A request with `push=false` remains valid. With publication enabled, the entry accepts push work while executors are temporarily offline.

@@ -108,6 +108,7 @@ func newDurableHTTPFixture(t *testing.T) durableHTTPFixture {
 		t.Fatal(err)
 	}
 	server := newTestServer(t, compatToken, nil)
+	server.cfg.Executor.repository = "registry.example.test/compat"
 	server.cfg.DurableUploadTimeout = time.Minute
 	server.cfg.DurableSyncWaitTTL = time.Minute
 	server.durable = &durableEntry{
@@ -383,6 +384,27 @@ func TestSaturatedEntryKeepsHealthAndBuildLookupAvailable(t *testing.T) {
 		res.Body.Close()
 		if res.StatusCode != want {
 			t.Errorf("%s returned %d, want %d", path, res.StatusCode, want)
+		}
+	}
+}
+
+func TestDurablePushAdmissionWithoutExecutors(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	zip := compat.MetadataZip("registry.example.test/compat:one")
+	f.server.cfg.Executor.repository = ""
+	for _, fields := range []map[string]string{nil, {"push": "true"}} {
+		resp, _, _ := compat.CreateBuild(f.client, zip, fields)
+		if resp.StatusCode != 400 {
+			t.Fatalf("disabled push: %d", resp.StatusCode)
+		}
+	}
+	for _, push := range []string{"false", "true"} {
+		if push == "true" {
+			f.server.cfg.Executor.repository = "registry.example.test/compat"
+		}
+		resp, _, _ := compat.CreateBuild(f.client, zip, map[string]string{"push": push})
+		if resp.StatusCode != 202 {
+			t.Fatalf("push=%s: %d", push, resp.StatusCode)
 		}
 	}
 }

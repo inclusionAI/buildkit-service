@@ -136,7 +136,7 @@ func (s *Store) StartSolve(ctx context.Context, l *ExecutionLease, stage string)
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE builds b SET state='running', started_at=COALESCE(started_at,clock_timestamp()),
-			solve_count=solve_count+1,worker_addr=w.addr,node_ip=w.node_ip,error=NULL
+			solve_count=solve_count+1,worker_addr=COALESCE(a.worker_addr,w.addr),node_ip=COALESCE(a.worker_node_ip,w.node_ip),error=NULL
 			FROM execution_attempts a JOIN executor_workers w ON w.uid=a.worker
 			WHERE b.id=$1 AND a.build_id=b.id AND a.generation=$2`, b.id, b.generation)
 		if err != nil {
@@ -351,7 +351,7 @@ func (b *activeExecution) finish(ctx context.Context, tx pgx.Tx, outcome Executi
 
 func (b *activeExecution) reserveSuspect(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `INSERT INTO execution_suspects(build_id,generation,stage,pool,node,worker,addr,solve_ref)
-				SELECT a.build_id,a.generation,s.stage,a.pool,a.node,a.worker,w.addr,s.solve_ref
+				SELECT a.build_id,a.generation,s.stage,a.pool,a.node,a.worker,COALESCE(a.worker_addr,w.addr),s.solve_ref
 				FROM execution_attempts a JOIN executor_workers w ON w.uid=a.worker
 				JOIN execution_solves s USING(build_id,generation)
 				WHERE a.build_id=$1 AND a.generation=$2 AND s.stage=$3`, b.id, b.generation, b.stage)

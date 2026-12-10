@@ -67,10 +67,11 @@ func (s *directPublicationTestStore) AdvancePublication(_ context.Context, p dur
 func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 	const manifest = `{"schemaVersion":2}`
 	hash := digest.FromString(manifest).String()
-	for _, fault := range []string{"healthy", "write_missing", "receipt_lost"} {
+	for _, fault := range []string{"healthy", "write_missing", "receipt_lost", "source_unavailable"} {
 		t.Run(fault, func(t *testing.T) {
 			var mu sync.Mutex
 			var puts []string
+			sourceDown := fault == "source_unavailable"
 			available := map[string]bool{"durable-oci": true, "durable-nydus": true, hash: true}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
@@ -104,6 +105,16 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 					w.Header().Set("Docker-Content-Digest", hash)
 					w.WriteHeader(http.StatusCreated)
 				default:
+					if fault == "source_unavailable" && tag == "out-oci" && !available[tag] {
+						w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
+						w.Header().Set("Docker-Content-Digest", digest.FromString("previous").String())
+						w.Header().Set("Content-Length", "8")
+						return
+					}
+					if sourceDown && (tag == "durable-oci" || tag == hash) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					if !available[tag] {
 						http.NotFound(w, r)
 						return
@@ -126,7 +137,17 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 			x := &buildExecutor{cfg: Config{Executor: executorConfig{repository: "first.example/test/image," + repo, tagPrefix: "out-"}}, store: store, publication: newTestRegistryImageChecker(t, host, time.Second, ""), publicationSlots: make(chan struct{}, 1)}
 			l := &durable.ExecutionLease{Build: &durable.BuildRecord{ID: "build", ImageType: imageTypeBoth}}
 			err := x.publishExecution(t.Context(), l)
-			if fault != "healthy" {
+			if fault == "source_unavailable" {
+				if err == nil || len(puts) != 0 || store.pending[0].Phase != "selected" {
+					t.Fatalf("source error armed write: err=%v puts=%v state=%v", err, puts, store.pending)
+				}
+				mu.Lock()
+				sourceDown = false
+				mu.Unlock()
+				if err := x.publishExecution(t.Context(), l); err != nil {
+					t.Fatal(err)
+				}
+			} else if fault != "healthy" {
 				if err == nil || len(store.pending) != 2 || store.pending[0].Phase != "sending" {
 					t.Fatal("expected an unconfirmed write", err, store.pending)
 				}

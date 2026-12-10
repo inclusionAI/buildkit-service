@@ -79,6 +79,7 @@ spec:
             - {{ printf "--routing-targets-json=%s" ($a.routingTargets | toJson) | quote }}
             {{- end }}
             {{- if $entry }}
+            - {{ printf "--executor-publish-repository=%s" $a.executor.publishRepositories | quote }}
             - "--listen=:8080"
             - "--auth-token=$(BUILDCTL_DAEMON_TOKEN)"
             - "--keep-ttl=30m"

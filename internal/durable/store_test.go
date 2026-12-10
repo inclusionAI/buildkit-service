@@ -232,7 +232,7 @@ func TestWindowUploadInterrupted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reaped, err := store.ReapExpiredUploads(context.Background(), 10)
+	reaped, err := store.ReapExpiredUploads(context.Background(), "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestWindowFileWrittenThenCommitInterrupted(t *testing.T) {
 		`UPDATE uploads SET expires_at = now() - interval '1 second' WHERE build_id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
-	reaped, err := store.ReapExpiredUploads(context.Background(), 10)
+	reaped, err := store.ReapExpiredUploads(context.Background(), "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

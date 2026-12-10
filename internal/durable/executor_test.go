@@ -72,7 +72,8 @@ func TestRegisterExecutorPoolReplacesRecreatedWorker(t *testing.T) {
 	old := []ExecutorWorker{{UID: "old", Node: "n1", Addr: "tcp://10.0.0.1:1234", NodeLimit: 2, WorkerLimit: 1}}
 	registerExecutors(t, store, 2, old...)
 	id := executorBuild(t, store, "scope", "oci", false, 0)
-	if _, err := store.ClaimExecution(ctx, "scope", id, "o1", "pool", []string{"old"}, time.Minute); err != nil {
+	oldLease, err := store.ClaimExecution(ctx, "scope", id, "o1", "pool", []string{"old"}, time.Minute)
+	if err != nil {
 		t.Fatal(err)
 	}
 	recreated := []ExecutorWorker{{UID: "new", Node: "n1", Addr: "tcp://10.0.0.1:1234", NodeLimit: 2, WorkerLimit: 1}}
@@ -84,6 +85,12 @@ func TestRegisterExecutorPoolReplacesRecreatedWorker(t *testing.T) {
 		t.Fatalf("stale member kept: n=%d err=%v", stale, err)
 	}
 	id2 := executorBuild(t, store, "scope", "oci", false, 0)
+	if _, err := store.ClaimExecution(ctx, "scope", id2, "o2", "pool", []string{"new"}, time.Minute); !errors.Is(err, ErrNoExecution) {
+		t.Fatalf("reused address has live lease: %v", err)
+	}
+	if err := store.FinishExecution(ctx, oldLease, ExecutionFailed, "test completed", 0); err != nil {
+		t.Fatal(err)
+	}
 	l, err := store.ClaimExecution(ctx, "scope", id2, "o2", "pool", []string{"new"}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -93,8 +100,7 @@ func TestRegisterExecutorPoolReplacesRecreatedWorker(t *testing.T) {
 	}
 }
 
-// Reclaim stale reservations without disturbing active reservations.
-func TestReapReleasesSuspectQuotaOnTerminalBuilds(t *testing.T) {
+func TestReapRetainsSuspectUntilWorkerRetirement(t *testing.T) {
 	ctx := t.Context()
 	store := openTestStore(t, testDSN(t))
 	registerExecutors(t, store, 6,
@@ -129,12 +135,27 @@ func TestReapReleasesSuspectQuotaOnTerminalBuilds(t *testing.T) {
 	if _, err := store.ReapExecutions(ctx, "scope", 8); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", terminal).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("terminal suspect lost: n=%d err=%v", n, err)
+	}
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", expired).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("deadline-expired suspect lost: n=%d err=%v", n, err)
+	}
+	replacement := executorWorker("new", "n1", 1, 6)
+	replacement.Addr = executorWorker("w2", "n1", 1, 6).Addr
+	registerExecutors(t, store, 6, replacement)
+	next := executorBuild(t, store, "scope", "oci", false, 0)
+	if _, err := store.ClaimExecution(ctx, "scope", next, "new-owner", "pool", []string{"new"}, time.Minute); !errors.Is(err, ErrNoExecution) {
+		t.Fatalf("reassigned address must wait for retirement: %v", err)
+	}
+	execSQL(t, store, "INSERT INTO executor_retired_workers(uid) VALUES($1)", "w2")
+	if _, err := store.ReapExecutions(ctx, "scope", 8); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", terminal).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("terminal suspect kept: n=%d err=%v", n, err)
+		t.Fatalf("retired suspect=%d err=%v", n, err)
 	}
-	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", expired).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("deadline-expired suspect kept: n=%d err=%v", n, err)
-	}
+	claimExecutor(t, store, "scope", next, "new-owner", "new")
 }
 func execSQL(t *testing.T, s *Store, sql string, args ...any) {
 	t.Helper()
@@ -347,7 +368,7 @@ func TestExecutionRecoveryFenceAndSuspectQuota(t *testing.T) {
 	}
 	// The unindexed old-generation upload is discoverable after process loss.
 	execSQL(t, a, "UPDATE uploads SET expires_at=clock_timestamp()-interval '1 second' WHERE log_build_id=$1", id)
-	ad := Admission{Store: b, Fleet: fleet}
+	ad := Admission{Store: b, Fleet: fleet, EntryScope: "scope"}
 	if _, err := ad.ReapOne(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -724,5 +745,37 @@ func TestFinishExecutionLogSealsOpenAttemptWithLiveLease(t *testing.T) {
 	}
 	if got, err := store.HTTPLogStatus(ctx, "scope", id); err != nil || got != "complete" {
 		t.Fatalf("log status=%q err=%v want=complete", got, err)
+	}
+}
+
+func TestAddressChangeWhileLeaseIsActive(t *testing.T) {
+	s := openTestStore(t, testDSN(t))
+	ctx := t.Context()
+	w := executorWorker("stable", "node", 1, 1)
+	registerExecutors(t, s, 1, w)
+	id := executorBuild(t, s, "scope", "oci", false, 0)
+	lease := claimExecutor(t, s, "scope", id, "one", w.UID)
+	old := w.Addr
+	w.Addr = "tcp://stable:4321"
+	w.WorkerLimit = 2
+	w.NodeLimit = 2
+	registerExecutors(t, s, 2, w)
+	if err := s.StartSolve(ctx, lease, "oci"); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.GetBuild(ctx, "scope", id)
+	if err != nil || rec.WorkerAddr != old {
+		t.Fatalf("old endpoint: %+v %v", rec, err)
+	}
+	next := executorBuild(t, s, "scope", "oci", false, 0)
+	if _, err := s.ClaimExecution(ctx, "scope", next, "two", "pool", []string{w.UID}, time.Minute); !errors.Is(err, ErrNoExecution) {
+		t.Fatalf("new endpoint bypassed draining lease: %v", err)
+	}
+	if err := s.FinishExecution(ctx, lease, ExecutionSucceeded, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	got := claimExecutor(t, s, "scope", next, "two", w.UID)
+	if got.Worker.Addr != w.Addr || got.Worker.WorkerLimit != 2 {
+		t.Fatalf("replacement: %+v", got.Worker)
 	}
 }

@@ -21,6 +21,7 @@ var ErrNotFound = errors.New("build not found")
 
 // UploadReservation is an intake reservation: the window metadata ahead of the 202 response.
 type UploadReservation struct {
+	EntryScope      string
 	MaxQueuedBuilds int64
 	MaxQueuedBytes  int64
 	BuildID         string
@@ -182,9 +183,9 @@ func (s *Store) ReserveUpload(ctx context.Context, r UploadReservation) error {
 				return err
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO uploads (
-				build_id, state, file_store_id, object_key, reserved_bytes, image, mode, image_type, push, reserved_at, expires_at
-			) VALUES ($1, 'staging', $2, $3, $4, $5, $6, $7, $8, now(), now()+$9::interval)`,
-				r.BuildID, r.StoreID, r.ObjectKey, r.ReservedBytes, r.Image, r.Mode, r.ImageType, r.Push, r.ExpiresIn.String())
+				build_id, state, file_store_id, object_key, reserved_bytes, image, mode, image_type, push, reserved_at, expires_at, file_scope
+			) VALUES ($1, 'staging', $2, $3, $4, $5, $6, $7, $8, now(), now()+$9::interval,$10)`,
+				r.BuildID, r.StoreID, r.ObjectKey, r.ReservedBytes, r.Image, r.Mode, r.ImageType, r.Push, r.ExpiresIn.String(), r.EntryScope)
 			return err
 		})
 	})
@@ -360,15 +361,15 @@ func (s *Store) RequestCancel(ctx context.Context, entryScope, id string) (*Buil
 // it first marks them as reaping inside one transaction to fence late CommitUpload calls; the caller then
 // deletes the object files; finally AckReapedUploads clears the rows. A missing file never blocks row
 // clearing (interrupted uploads produce exactly that).
-func (s *Store) ReapExpiredUploads(ctx context.Context, limit int) ([]ReapedUpload, error) {
+func (s *Store) ReapExpiredUploads(ctx context.Context, scope string, limit int) ([]ReapedUpload, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `UPDATE uploads SET state = 'reaping', reap_after = now() + interval '15 seconds'
 		WHERE build_id IN (
-			SELECT build_id FROM uploads WHERE (state = 'staging' AND expires_at <= now()) OR (state = 'reaping' AND reap_after <= now())
+			SELECT build_id FROM uploads WHERE file_scope=$2 AND ((state = 'staging' AND expires_at <= now()) OR (state = 'reaping' AND reap_after <= now()))
 			ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
-		) RETURNING build_id, file_store_id, object_key`, limit)
+		) RETURNING build_id, file_store_id, object_key`, limit, scope)
 	if err != nil {
 		return nil, err
 	}

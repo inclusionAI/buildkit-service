@@ -169,8 +169,8 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 		// Count all live reservations, including those made through overlapping pools.
 		// Prefer spare capacity on the physical node before choosing a worker on it.
 		err = tx.QueryRow(ctx, `WITH live AS MATERIALIZED (
-				SELECT pool,node,worker,false AS suspect FROM execution_attempts WHERE finished_at IS NULL
-				UNION ALL SELECT pool,node,worker,true FROM execution_suspects
+				SELECT a.pool,a.node,a.worker,COALESCE(a.worker_addr,w.addr) AS addr,false AS suspect FROM execution_attempts a JOIN executor_workers w ON w.uid=a.worker WHERE a.finished_at IS NULL
+				UNION ALL SELECT pool,node,worker,addr,true FROM execution_suspects
 			), node_load AS (
 				SELECT node,count(*) AS used FROM live GROUP BY node
 			), worker_load AS (
@@ -181,6 +181,9 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 			JOIN executor_workers w ON w.uid=m.worker JOIN executor_nodes n ON n.name=w.node
 			LEFT JOIN node_load nl ON nl.node=n.name LEFT JOIN worker_load wl ON wl.worker=w.uid
 			WHERE m.pool=$1 AND w.uid=ANY($2::text[])
+			AND NOT EXISTS (SELECT 1 FROM executor_retired_workers r WHERE r.uid=w.uid)
+			AND NOT EXISTS (SELECT 1 FROM live l WHERE l.worker=w.uid AND (l.addr<>w.addr OR l.node<>w.node))
+			AND (SELECT count(*) FROM live l WHERE l.addr=w.addr)<w.capacity
 			AND (SELECT count(*) FROM live WHERE pool=$1)<p.capacity
 			AND coalesce(nl.used,0)<n.capacity AND coalesce(wl.used,0)<w.capacity
 			ORDER BY coalesce(wl.suspect,false),
@@ -204,8 +207,8 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO execution_attempts(build_id,generation,owner,pool,node,worker,log_state) VALUES($1,$2,$3,$4,$5,$6,'open')`,
-			buildID, l.Generation, owner, pool, w.Node, w.UID)
+		_, err = tx.Exec(ctx, `INSERT INTO execution_attempts(build_id,generation,owner,pool,node,worker,log_state,worker_addr,worker_node_ip) VALUES($1,$2,$3,$4,$5,$6,'open',$7,$8)`,
+			buildID, l.Generation, owner, pool, w.Node, w.UID, w.Addr, w.NodeIP)
 		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

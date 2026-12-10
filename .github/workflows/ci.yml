@@ -47,6 +47,12 @@ jobs:
   go:
     runs-on: ubuntu-latest
     services:
+      registry:
+        image: registry:3
+        env:
+          REGISTRY_STORAGE_DELETE_ENABLED: "true"
+        ports:
+          - 127.0.0.1:5000:5000
       postgres:
         image: postgres:16
         env:
@@ -80,6 +86,10 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Verify registry tag retention
+        env:
+          REGISTRY_TEST_URL: http://127.0.0.1:5000
+        run: bash scripts/test-registry-attempt-retention.sh
 
   helm:
     runs-on: ubuntu-latest

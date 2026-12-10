@@ -90,7 +90,7 @@ func TestAdmissionReapCleansOrphanKeyAcrossShards(t *testing.T) {
 	admission, local := openAdmission(t)
 	id := newBuildID(t)
 	payload := []byte("orphan from interrupted commit")
-	err := admission.Store.ReserveUpload(context.Background(), UploadReservation{
+	err := admission.Store.ReserveUpload(context.Background(), UploadReservation{EntryScope: admission.EntryScope,
 		BuildID: id, StoreID: "store-orphan-intent", ObjectKey: id,
 		ReservedBytes: int64(len(payload)), Image: "r.test/ns:orphan",
 		Mode: "default_mode", ImageType: "nydus", Push: false,
@@ -129,7 +129,7 @@ func TestReaperReclaimsAbandonedLease(t *testing.T) {
 	a, local := openAdmission(t)
 	ctx := context.Background()
 	id := newBuildID(t)
-	if err := a.Store.ReserveUpload(ctx, UploadReservation{BuildID: id, ObjectKey: id, StoreID: "one", ExpiresIn: time.Minute}); err != nil {
+	if err := a.Store.ReserveUpload(ctx, UploadReservation{EntryScope: a.EntryScope, BuildID: id, ObjectKey: id, StoreID: "one", ExpiresIn: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	path := local.Shards()[0].pendingPath(id)
@@ -139,7 +139,7 @@ func TestReaperReclaimsAbandonedLease(t *testing.T) {
 	if _, err := a.Store.pool.Exec(ctx, "UPDATE uploads SET expires_at=now()-interval '1 second' WHERE build_id=$1", id); err != nil {
 		t.Fatal(err)
 	}
-	items, err := a.Store.ReapExpiredUploads(ctx, 1)
+	items, err := a.Store.ReapExpiredUploads(ctx, a.EntryScope, 1)
 	if err != nil || len(items) != 1 || items[0].BuildID != id {
 		t.Fatalf("claim %s: %+v %v", id, items, err)
 	}

@@ -277,7 +277,7 @@ func TestRemoteReaperKeepsReservationUntilEveryOwnerRecovers(t *testing.T) {
 	sa, sb := testShardServer(t, a, 4096), testShardServer(t, b, 4096)
 	buildID := newBuildID(t)
 	key := uploadObjectKey(buildID[:32], time.Now().Add(-time.Second))
-	if err := admission.Store.ReserveUpload(ctx, UploadReservation{BuildID: buildID, ObjectKey: key, ExpiresIn: time.Minute}); err != nil {
+	if err := admission.Store.ReserveUpload(ctx, UploadReservation{EntryScope: admission.EntryScope, BuildID: buildID, ObjectKey: key, ExpiresIn: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(b.pendingPath(key), []byte("partial"), 0600); err != nil {

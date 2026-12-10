@@ -17,7 +17,7 @@ import (
 
 var errPublicationConflict = errors.New("manifest digest differs")
 
-func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest) error {
+func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, authorize func() (bool, error)) error {
 	_, err := r.resolveImage(ctx, src.String(), func(ctx context.Context, resolver remotes.Resolver, desc ocispec.Descriptor) error {
 		const maxManifest = 4 << 20
 		if desc.Digest != expected || desc.Size <= 0 || desc.Size > maxManifest || !(images.IsManifestType(desc.MediaType) || images.IsIndexType(desc.MediaType)) {
@@ -42,6 +42,12 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 		pusher, err := resolver.Pusher(ctx, dst.String())
 		if err != nil {
 			return err
+		}
+		if authorize != nil {
+			granted, err := authorize()
+			if err != nil || !granted {
+				return err
+			}
 		}
 		writer, err := pusher.Push(ctx, desc)
 		if err == nil {

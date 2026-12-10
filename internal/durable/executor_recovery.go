@@ -51,11 +51,10 @@ func (s *Store) ReapExecutions(ctx context.Context, scope string, limit int) (in
 		if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&cutoff); err != nil {
 			return err
 		}
-		// Suspects pin worker capacity for uncertain outcomes. Once the owning
-		// build can no longer run (terminal state or passed deadline) the
-		// reservation must be freed even without a fingerprint confirmation
-		if _, err := tx.Exec(ctx, `DELETE FROM execution_suspects s USING builds b
-			WHERE b.id=s.build_id AND (b.state IN ('succeeded','failed','canceled') OR b.deadline_at<=$1)`, cutoff); err != nil {
+		// Only an operator-confirmed retired worker or positive Solve evidence
+		// releases ambiguous capacity. Losing membership alone is insufficient.
+		if _, err := tx.Exec(ctx, `DELETE FROM execution_suspects s USING builds b, executor_retired_workers r
+			WHERE s.build_id=b.id AND b.entry_scope=$1 AND r.uid=s.worker`, scope); err != nil {
 			return err
 		}
 		lease, err := collect(reapLeaseCandidatesSQL, true, scope, s.publish, limit, cutoff)
