@@ -11,6 +11,11 @@
 {{- end }}
 {{- if not $writes }}{{ fail "durableExecution.filestore.shards must contain a writable shard" }}{{ end }}
 {{- if or (lt (int $a.executor.concurrency) 1) (gt (int $a.executor.concurrency) (int $a.poolConcurrency)) }}{{ fail "executor concurrency must be positive and <= durableExecution.poolConcurrency" }}{{ end }}
+{{- range $name, $mode := $a.modes }}
+{{- if and $mode.routingEnabled (not $a.routingTargets) }}
+{{- fail (printf "durableExecution.routingTargets is required: build mode %s enables routing" $name) }}
+{{- end }}
+{{- end }}
 {{- if or (lt (int $a.entry.replicas) 0) (lt (int $a.executor.replicas) 0) (lt (int $a.entry.uploadConcurrency) 1) (lt (int $a.filestore.maxConcurrent) 1) }}{{ fail "Durable replicas must be nonnegative and per-Pod concurrency positive" }}{{ end }}
 {{- if and $a.executor.publishRepositories (not $a.executor.dockerConfigSecret) }}{{ fail "durableExecution.executor.dockerConfigSecret is required for push" }}{{ end }}
 {{- $secret := required "durableExecution.secretName is required" $a.secretName }}
@@ -62,20 +67,29 @@ spec:
             - "--durable-{{ $role }}"
             - "--durable-scope={{ $a.scope }}"
             - "--work-dir=/data/work"
-            - {{ printf "--registry-check-host-rules=%s" (include "buildkit-service.registryHostRules" (dict "root" $ "daemon" dict)) | quote }}
+            - {{ printf "--registry-check-host-rules=%s" (include "buildkit-service.registryHostRules" (dict "root" $ "daemon" $a)) | quote }}
             - "--max-concurrency={{ $a.poolConcurrency }}"
             - {{ printf "--default-mode=%s" $a.defaultMode | quote }}
+            {{- if $a.modes }}
+            - {{ printf "--modes-json=%s" ($a.modes | toJson) | quote }}
+            {{- else }}
             - {{ printf "--modes-json=%s" (dict $a.defaultMode (dict "concurrency" $a.poolConcurrency) | toJson) | quote }}
+            {{- end }}
+            {{- if and (not $entry) $a.routingTargets }}
+            - {{ printf "--routing-targets-json=%s" ($a.routingTargets | toJson) | quote }}
+            {{- end }}
             {{- if $entry }}
             - "--listen=:8080"
             - "--auth-token=$(BUILDCTL_DAEMON_TOKEN)"
             - "--keep-ttl=30m"
             - "--durable-upload-concurrency={{ $cfg.uploadConcurrency }}"
-            - "--durable-max-queued-builds=0"
-            - "--durable-max-queued-bytes=0"
+            - "--durable-max-queued-builds={{ $cfg.maxQueuedBuilds | int64 }}"
+            - "--durable-max-queued-bytes={{ $cfg.maxQueuedBytes | int64 }}"
             - "--db-max-conns={{ $a.entry.dbMaxConns }}"
             {{- else }}
             - "--executor-pool={{ $a.pool }}"
+            - "--executor-workers-json=/etc/durable/workers.json"
+            - "--executor-healthz-addr=127.0.0.1:8081"
             - "--executor-concurrency={{ $cfg.concurrency }}"
             - "--executor-lease-ttl=90s"
             - "--executor-drain-timeout=100s"
@@ -98,6 +112,21 @@ spec:
                 secretKeyRef: {name: {{ $secret | quote }}, key: shard-token}
             - {name: BUILDCTL_DURABLE_SHARDS, value: {{ $urls | toJson | quote }}}
             - {name: BUILDCTL_DURABLE_WRITE_SHARDS, value: {{ join "," $writes | quote }}}
+            {{- $mem := $cfg.resources.limits.memory | toString }}
+            {{- if regexMatch "^[0-9]+(Ki|Mi|Gi|Ti)$" $mem }}
+            {{- $gnum := int (regexFind "^[0-9]+" $mem) }}
+            {{- $mult := 1 }}
+            {{- if eq (regexFind "(Ki|Mi|Gi|Ti)$" $mem) "Ki" }}{{- $mult = 1024 }}{{- else if eq (regexFind "(Ki|Mi|Gi|Ti)$" $mem) "Mi" }}{{- $mult = 1048576 }}{{- else if eq (regexFind "(Ki|Mi|Gi|Ti)$" $mem) "Gi" }}{{- $mult = 1073741824 }}{{- else }}{{- $mult = 1099511627776 }}{{- end }}
+            # Cap GOMEMLIMIT at 85% of the container limit so non-heap memory,
+            # stacks and the kernel keep headroom before the cgroup OOM
+            # boundary. The value is derived at byte level so small limits keep
+            # the ratio without integer truncation; anything but an integer
+            # count with a Ki/Mi/Gi/Ti suffix fails the render instead of
+            # producing a value the Go runtime would reject or misread.
+            - {name: GOMEMLIMIT, value: {{ printf "%dB" (div (mul 85 (mul $gnum $mult)) 100) | quote }}}
+            {{- else }}
+            {{- fail (printf "durableExecution resources.limits.memory %q must be an integer with a Ki/Mi/Gi/Ti suffix for the GOMEMLIMIT derivation" $mem) }}
+            {{- end }}
             {{- if $entry }}
             - name: BUILDCTL_DAEMON_TOKEN
               valueFrom:
@@ -110,6 +139,12 @@ spec:
             exec:
               command: [sh, -ec, 'curl -fsS --max-time 3 http://127.0.0.1:8080/healthz >/dev/null']
             timeoutSeconds: 4
+          livenessProbe:
+            exec:
+              command: [sh, -ec, 'curl -fsS --max-time 3 http://127.0.0.1:8080/healthz >/dev/null']
+            timeoutSeconds: 4
+            periodSeconds: 10
+            failureThreshold: 6
           lifecycle:
             preStop:
               exec:
@@ -117,24 +152,42 @@ spec:
                   - sh
                   - -ec
                   - |
+                    # Sleep first: endpoint removal and load-balancer propagation
+                    # must finish while the entry still serves normally.
+                    sleep 8
                     touch /data/work/.draining
                     for i in $(seq 1 45); do
                       if curl -fsS --max-time 1 -H "Authorization: Bearer ${BUILDCTL_DAEMON_TOKEN}" http://127.0.0.1:8080/v1/drain-status | grep -Eq '"submitting":[ ]*0([,}])'; then break; fi
                       sleep 1
                     done
             {{- else }}
-            - name: BUILDCTL_EXECUTOR_WORKERS
-              valueFrom:
-                configMapKeyRef: {name: {{ required "durableExecution.executor.workersConfigMap is required" $cfg.workersConfigMap | quote }}, key: workers.json}
             {{- if $cfg.publishRepositories }}
             - {name: DOCKER_CONFIG, value: /registry}
             {{- end }}
+            {{- end }}
+          {{- if not $entry }}
+          # Kubelet sends httpGet probes from the host network namespace, where
+          # 127.0.0.1 is the host loopback, so the in-container health endpoint
+          # must be probed with an in-container exec instead.
+          livenessProbe:
+            exec:
+              command: [sh, -ec, 'curl -fsS --max-time 3 http://127.0.0.1:8081/healthz >/dev/null']
+            timeoutSeconds: 4
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec:
+                command: [sh, -ec, 'sleep 8']
             {{- end }}
           resources: {{ $cfg.resources | toYaml | nindent 12 }}
           volumeMounts:
             - {name: work, mountPath: /data}
             {{- if $a.executor.dockerConfigSecret }}
             - {name: registry, mountPath: /registry, readOnly: true}
+            {{- end }}
+            {{- if not $entry }}
+            - {name: workers, mountPath: /etc/durable/workers.json, subPath: workers.json, readOnly: true}
             {{- end }}
       volumes:
         - {name: work, emptyDir: {}}
@@ -143,6 +196,28 @@ spec:
           secret:
             secretName: {{ $a.executor.dockerConfigSecret }}
             items: [{key: .dockerconfigjson, path: config.json}]
+        {{- end }}
+        {{- if not $entry }}
+        - name: workers
+          configMap:
+            name: {{ required "durableExecution.executor.workersConfigMap is required" $cfg.workersConfigMap | quote }}
+            items: [{key: workers.json, path: workers.json}]
+        {{- end }}
+        {{- if gt (int $cfg.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $base }}-{{ $role }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+spec:
+  # Voluntary evictions may take at most one Pod of this role at a time;
+  # maxUnavailable stays correct when the entry HPA changes the replica count.
+  # A single-replica role renders no PDB: operators scale for redundancy
+  # instead of blocking node rotation.
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{ $selector | toJson }}
         {{- end }}
 {{- end }}
 ---

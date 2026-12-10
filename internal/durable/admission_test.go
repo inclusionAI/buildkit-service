@@ -209,3 +209,49 @@ func TestAdmissionDefaultDeadlineFollowsMaxDeadline(t *testing.T) {
 		t.Fatalf("default deadline span=%v, want MaxDeadline(30m)±1m", span)
 	}
 }
+
+// Pages release their connection, preserve ordering across page boundaries and isolate scopes.
+func TestListBuildPageCoversScopeInOrder(t *testing.T) {
+	admission, _ := openAdmission(t)
+	var expected []string
+	for _, body := range []string{"aaa", "bbb", "ccc"} {
+		rec, _, err := admission.Submit(context.Background(), SubmitRequest{Zip: strings.NewReader(body), ZipBytes: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = append(expected, rec.ID)
+	}
+	seen := make(map[string]bool)
+	var ordered []string
+	after, afterID := time.Time{}, ""
+	for {
+		page, err := admission.Store.ListBuildPage(context.Background(), admission.EntryScope, after, afterID, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rec := range page {
+			if seen[rec.ID] {
+				t.Fatalf("duplicate row across pages: %s", rec.ID)
+			}
+			seen[rec.ID] = true
+			ordered = append(ordered, rec.ID)
+		}
+		if len(page) < 2 {
+			break
+		}
+		last := page[len(page)-1]
+		after, afterID = last.CreatedAt, last.ID
+	}
+	if len(ordered) != len(expected) {
+		t.Fatalf("paged list missed rows: got %v want %v", ordered, expected)
+	}
+	for _, id := range expected {
+		if !seen[id] {
+			t.Fatalf("missing build %s in pages: %v", id, ordered)
+		}
+	}
+	page, err := admission.Store.ListBuildPage(context.Background(), "other-scope", time.Time{}, "", 10)
+	if err != nil || len(page) != 0 {
+		t.Fatalf("cross-scope page must be empty: %v %v", page, err)
+	}
+}

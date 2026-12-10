@@ -38,9 +38,6 @@ func (s *Store) executionTx(ctx context.Context, run func(context.Context, pgx.T
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET LOCAL synchronous_commit=on"); err != nil {
-			return err
-		}
 		return run(ctx, tx)
 	})
 }
@@ -52,58 +49,65 @@ func lockExecutionCapacity(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-// Pool membership and all three limits are fixed by first registration.
-// Inconsistent configurations on another executor fail before it polls tasks.
+// Pool capacity and membership follow the latest registration instead of being
+// frozen by the first one: a recreated buildkitd pod changes UID/IP, a scaled
+// pool changes members, and a 792-worker inventory cannot round-trip through
+// env limits anyway. Restarting an executor with a changed
+// workers.json must not crashloop; removed members lose their quota, and the
+// executor_workers rows stay for the FK history of finished attempts/suspects.
+// Rolling updates converge: each executor registers its startup view once, the
+// latest registration wins, and claims naming a removed member simply find no
+// worker until the rollout settles.
 func (s *Store) RegisterExecutorPool(ctx context.Context, p ExecutorPool) error {
 	if p.Name == "" || p.Limit <= 0 || len(p.Workers) == 0 {
 		return errors.New("invalid executor pool")
 	}
 	seen := make(map[string]bool)
+	addrs := make(map[string]bool)
 	for _, w := range p.Workers {
-		if w.UID == "" || w.Node == "" || w.Addr == "" || w.WorkerLimit <= 0 || w.NodeLimit <= 0 || seen[w.UID] {
+		if w.UID == "" || w.Node == "" || w.Addr == "" || w.WorkerLimit <= 0 || w.NodeLimit <= 0 || seen[w.UID] || addrs[w.Addr] {
 			return errors.New("invalid or duplicate executor worker")
 		}
 		seen[w.UID] = true
+		addrs[w.Addr] = true
 	}
 	return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockExecutionCapacity(ctx, tx); err != nil {
 			return err
 		}
-		result, err := tx.Exec(ctx, "INSERT INTO executor_pools VALUES($1,$2) ON CONFLICT DO NOTHING", p.Name, p.Limit)
-		if err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO executor_pools(name,capacity) VALUES($1,$2)
+			ON CONFLICT (name) DO UPDATE SET capacity=EXCLUDED.capacity`, p.Name, p.Limit); err != nil {
 			return err
 		}
-		newPool := result.RowsAffected() == 1
+		uids := make([]string, 0, len(p.Workers))
 		for _, w := range p.Workers {
-			if newPool {
-				if _, err := tx.Exec(ctx, "INSERT INTO executor_nodes VALUES($1,$2) ON CONFLICT DO NOTHING", w.Node, w.NodeLimit); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(ctx, "INSERT INTO executor_workers(uid,node,addr,node_ip,capacity) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", w.UID, w.Node, w.Addr, w.NodeIP, w.WorkerLimit); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(ctx, "INSERT INTO executor_pool_workers VALUES($1,$2)", p.Name, w.UID); err != nil {
-					return err
-				}
-			}
-			var matches bool
-			err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM executor_pool_workers m JOIN executor_pools p ON p.name=m.pool
-				JOIN executor_workers w ON w.uid=m.worker JOIN executor_nodes n ON n.name=w.node
-				WHERE p.name=$1 AND p.capacity=$2 AND w.uid=$3 AND w.node=$4 AND w.addr=$5 AND w.node_ip=$6 AND w.capacity=$7 AND n.capacity=$8)`,
-				p.Name, p.Limit, w.UID, w.Node, w.Addr, w.NodeIP, w.WorkerLimit, w.NodeLimit).Scan(&matches)
-			if err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO executor_nodes(name,capacity) VALUES($1,$2)
+				ON CONFLICT (name) DO UPDATE SET capacity=EXCLUDED.capacity`, w.Node, w.NodeLimit); err != nil {
 				return err
 			}
-			if !matches {
-				return fmt.Errorf("executor quota or membership mismatch for %s/%s", p.Name, w.UID)
+			// A recreated pod can come back with a new UID on the same address.
+			// Free the unique address from a stale row unless another pool
+			// still claims that worker.
+			if _, err := tx.Exec(ctx, `UPDATE executor_workers SET addr='reaped:'||uid
+				WHERE addr=$1 AND uid<>$2 AND NOT EXISTS (
+					SELECT 1 FROM executor_pool_workers m WHERE m.worker=executor_workers.uid AND m.pool<>$3)`,
+				w.Addr, w.UID, p.Name); err != nil {
+				return err
 			}
+			if _, err := tx.Exec(ctx, `INSERT INTO executor_workers(uid,node,addr,node_ip,capacity) VALUES($1,$2,$3,$4,$5)
+				ON CONFLICT (uid) DO UPDATE SET node=EXCLUDED.node,addr=EXCLUDED.addr,node_ip=EXCLUDED.node_ip,capacity=EXCLUDED.capacity`,
+				w.UID, w.Node, w.Addr, w.NodeIP, w.WorkerLimit); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO executor_pool_workers(pool,worker) VALUES($1,$2)
+				ON CONFLICT (pool,worker) DO NOTHING`, p.Name, w.UID); err != nil {
+				return err
+			}
+			uids = append(uids, w.UID)
 		}
-		var count int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM executor_pool_workers WHERE pool=$1", p.Name).Scan(&count); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM executor_pool_workers WHERE pool=$1 AND NOT (worker = ANY($2))`,
+			p.Name, uids); err != nil {
 			return err
-		}
-		if count != len(p.Workers) {
-			return fmt.Errorf("executor pool %s has different membership", p.Name)
 		}
 		return nil
 	})

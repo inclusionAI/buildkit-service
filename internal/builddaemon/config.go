@@ -36,7 +36,6 @@ type Config struct {
 	DurableSyncWaitTTL     time.Duration
 	DurableMaxQueuedBuilds int64
 	DurableMaxQueuedBytes  int64
-	DurableMinSync         int
 	DurableUploadTimeout   time.Duration
 	DurableMaxBuildTime    time.Duration
 	DurableEntry           bool

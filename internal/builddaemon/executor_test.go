@@ -1,6 +1,7 @@
 package builddaemon
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +31,17 @@ type attemptTestStore struct {
 	completedOCI bool
 	outcome      durable.ExecutionOutcome
 	seq          int64
+	routed       []string
+	routeErr     error
 	observe      func(context.Context, *durable.ExecutionLease, string, string) error
+}
+
+func (s *attemptTestStore) UpdateRoutedTarget(_ context.Context, _ *durable.ExecutionLease, target string) error {
+	if s.routeErr != nil {
+		return s.routeErr
+	}
+	s.routed = append(s.routed, target)
+	return nil
 }
 
 func (s *attemptTestStore) RenewExecution(ctx context.Context, _ *durable.ExecutionLease, _ time.Duration) error {
@@ -619,5 +632,201 @@ func TestExecutorHeartbeatTransientErrorRetries(t *testing.T) {
 	}
 	if store.outcome != durable.ExecutionSucceeded {
 		t.Fatalf("outcome = %s, want Succeeded", store.outcome)
+	}
+}
+
+// The executor must derive the same target as v1 from the complete source context.
+func TestExecutorRoutesRoutedModeFromSourceContext(t *testing.T) {
+	x, l, store, runner := newAttemptFixture(t)
+	modes, err := parseBuildModes(`{"production_mode":{"concurrency":1,"routingEnabled":true}}`, "production_mode", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := parseRoutingTargets(`["reg-a.test/akernel","reg-b.test/akernel"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.modes, x.router = modes, router
+	l.Build.Mode = "production_mode"
+	l.Build.Push = false
+
+	// v1 parity: compute the digest exactly as the v1 submission path does
+	// (shared extractZip, findBuildContext, sourceContextContentHash) on the
+	// same archive bytes and derive the expected rendezvous target from it.
+	zipBytes := compat.ZipBytes(map[string]string{"Dockerfile": "FROM scratch\n"})
+	reader, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Dir := t.TempDir()
+	if err := extractZipReader(reader, v1Dir, defaultMaxExtractedBytes, defaultMaxArchiveFiles); err != nil {
+		t.Fatal(err)
+	}
+	v1Context, err := findBuildContext(v1Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := sourceContextContentHash(v1Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := router.Route("reg.test/a:t", strings.TrimPrefix(digest, "source:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- x.execute(context.Background(), l, func() {}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not finish")
+	}
+	if len(store.routed) != 1 || store.routed[0] != expected {
+		t.Fatalf("persisted routed=%v want [%s]", store.routed, expected)
+	}
+	if l.Build.RoutedTarget != expected {
+		t.Fatalf("lease target=%s want %s", l.Build.RoutedTarget, expected)
+	}
+	if len(runner.requests) != 1 || runner.requests[0].Image != expected {
+		t.Fatalf("solve image=%v want %s", runner.requests, expected)
+	}
+	if store.outcome != durable.ExecutionSucceeded {
+		t.Fatalf("outcome=%s", store.outcome)
+	}
+}
+
+// Reuse the pinned target across generations, even when routing configuration changes.
+func TestExecutorReusesPersistedRoutedTarget(t *testing.T) {
+	x, l, store, runner := newAttemptFixture(t)
+	modes, err := parseBuildModes(`{"production_mode":{"concurrency":1,"routingEnabled":true}}`, "production_mode", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.modes = modes
+	l.Build.Mode = "production_mode"
+	l.Build.Push = false
+	l.Build.RoutedTarget = "reg-z.test/akernel/img:t"
+	done := make(chan error, 1)
+	go func() { done <- x.execute(context.Background(), l, func() {}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not finish")
+	}
+	if len(store.routed) != 0 {
+		t.Fatalf("re-routed: %v", store.routed)
+	}
+	if len(runner.requests) != 1 || runner.requests[0].Image != "reg-z.test/akernel/img:t" {
+		t.Fatalf("solve image=%v", runner.requests)
+	}
+}
+
+// Accept both a mounted inventory file and a literal inventory.
+func TestExecutorInventoryReadsWorkersFile(t *testing.T) {
+	payload := `[{"uid":"pod1","node":"n1","addr":"tcp://10.0.0.1:9094","node_ip":"10.0.0.1","node_limit":2,"worker_limit":1}]`
+	dir := t.TempDir()
+	file := filepath.Join(dir, "workers.json")
+	if err := os.WriteFile(file, []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pool, ids, err := executorInventory("pool", file, 1)
+	if err != nil {
+		t.Fatalf("file path inventory: %v", err)
+	}
+	if len(pool.Workers) != 1 || ids["tcp://10.0.0.1:9094"] != "pod1" {
+		t.Fatalf("pool=%v ids=%v", pool.Workers, ids)
+	}
+	if _, _, err := executorInventory("pool", filepath.Join(dir, "missing.json"), 1); err == nil || !strings.Contains(err.Error(), "read executor workers file") {
+		t.Fatalf("missing file err=%v", err)
+	}
+	if _, _, err := executorInventory("pool", payload, 1); err != nil {
+		t.Fatalf("literal inventory: %v", err)
+	}
+}
+
+// A transient store failure yields the lease. A permanent routing configuration error fails the build.
+func TestExecutorRouteBuildErrorClassification(t *testing.T) {
+	modes, err := parseBuildModes(`{"production_mode":{"concurrency":1,"routingEnabled":true}}`, "production_mode", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := parseRoutingTargets(`["reg-a.test/akernel","reg-b.test/akernel"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, l, store, _ := newAttemptFixture(t)
+	x.modes, x.router = modes, router
+	store.routeErr = errors.New("connection refused")
+	l.Build.Mode = "production_mode"
+	done := make(chan error, 1)
+	go func() { done <- x.execute(context.Background(), l, func() {}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("transient route error must propagate: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not finish")
+	}
+	if store.outcome != "" {
+		t.Fatalf("transient route error must not end the build: outcome=%s", store.outcome)
+	}
+	if len(store.routed) != 0 {
+		t.Fatalf("routed=%v", store.routed)
+	}
+
+	// Missing routing configuration is permanent.
+	x2, l2, store2, _ := newAttemptFixture(t)
+	x2.modes = modes
+	l2.Build.Mode = "production_mode"
+	done2 := make(chan error, 1)
+	go func() { done2 <- x2.execute(context.Background(), l2, func() {}) }()
+	select {
+	case err := <-done2:
+		// A terminal failure returns nil after FinishExecution records the outcome.
+		if err != nil {
+			t.Fatalf("terminal failure returned unexpectedly: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not finish")
+	}
+	if store2.outcome != durable.ExecutionFailed {
+		t.Fatalf("Config error outcome=%s", store2.outcome)
+	}
+}
+
+// A target equal to the input image is still pinned.
+func TestExecutorReusesPinnedTargetEqualToImage(t *testing.T) {
+	x, l, store, runner := newAttemptFixture(t)
+	modes, err := parseBuildModes(`{"production_mode":{"concurrency":1,"routingEnabled":true}}`, "production_mode", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.modes = modes
+	l.Build.Mode = "production_mode"
+	l.Build.Push = false
+	l.Build.RoutedTarget = l.Build.Image
+	done := make(chan error, 1)
+	go func() { done <- x.execute(context.Background(), l, func() {}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not finish")
+	}
+	if len(store.routed) != 0 {
+		t.Fatalf("re-routed: %v", store.routed)
+	}
+	if len(runner.requests) != 1 || runner.requests[0].Image != l.Build.Image {
+		t.Fatalf("solve image=%v", runner.requests)
 	}
 }

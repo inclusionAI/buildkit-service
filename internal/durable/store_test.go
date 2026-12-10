@@ -10,8 +10,11 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"testing"
 	"time"
 )
@@ -385,18 +388,103 @@ func TestConcurrentFirstMigration(t *testing.T) {
 	}
 }
 
-func TestTaskCommitRequiresConfiguredSynchronousReplicas(t *testing.T) {
+func TestTaskCommitRetriesReadOnlyTransaction(t *testing.T) {
 	ctx := context.Background()
-	s := openTestStore(t, testDSN(t))
+	base := openTestStore(t, testDSN(t))
 	fleet := mustFleet(t, mustShard(t, "s", t.TempDir()))
 	id := newBuildID(t)
-	_, c := reservePayload(t, s, fleet, id, []byte("test input"))
-	c.MinSyncReplicas = 1000
-	if _, err := s.CommitUpload(ctx, c); err == nil {
-		t.Fatal("commit accepted without required replicas")
+
+	var acquires atomic.Int32
+	cfg := base.pool.Config()
+	cfg.BeforeAcquire = func(ctx context.Context, conn *pgx.Conn) bool {
+		if acquires.Add(1) == 2 {
+			_, _ = conn.Exec(ctx, "SET default_transaction_read_only = on")
+		}
+		return true
 	}
-	if _, err := s.GetBuild(ctx, "compat-test", id); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("unaccepted task is visible: %v", err)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s := &Store{pool: pool}
+
+	_, c := reservePayload(t, s, fleet, id, []byte("test input"))
+	rec, err := s.CommitUpload(ctx, c)
+	if err != nil {
+		t.Fatalf("commit after read-only retry: %v", err)
+	}
+	if rec == nil || rec.ID != id {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	if got := acquires.Load(); got < 3 {
+		t.Fatalf("acquires=%d, want >=3 (reserve, commit, retry)", got)
+	}
+	if _, err := s.GetBuild(ctx, "compat-test", id); err != nil {
+		t.Fatalf("committed build not visible: %v", err)
+	}
+}
+
+func TestReserveUploadRetriesReadOnlyTransaction(t *testing.T) {
+	ctx := context.Background()
+	base := openTestStore(t, testDSN(t))
+
+	var acquires atomic.Int32
+	cfg := base.pool.Config()
+	cfg.BeforeAcquire = func(ctx context.Context, conn *pgx.Conn) bool {
+		if acquires.Add(1) == 1 {
+			_, _ = conn.Exec(ctx, "SET default_transaction_read_only = on")
+		}
+		return true
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s := &Store{pool: pool}
+
+	id := newBuildID(t)
+	err = s.ReserveUpload(ctx, UploadReservation{
+		BuildID: id, StoreID: "s", ObjectKey: id, ReservedBytes: 4,
+		Image: "registry.example.test/compat/ns:" + id[:12], Mode: "default_mode",
+		ImageType: "nydus", ExpiresIn: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("reserve after read-only retry: %v", err)
+	}
+	if got := acquires.Load(); got < 2 {
+		t.Fatalf("acquires=%d, want >=2 (reserve, retry)", got)
+	}
+}
+
+func TestRetryReadOnlyDoesNotRetryUncertainCommit(t *testing.T) {
+	var calls atomic.Int32
+	s := &Store{}
+	err := s.retryReadOnly(context.Background(), func(context.Context) error {
+		calls.Add(1)
+		return errors.Join(errCommitUncertain, &pgconn.PgError{Code: "25006"})
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("retryReadOnly retried an uncertain commit: calls=%d", calls.Load())
+	}
+	if !errors.Is(err, errCommitUncertain) {
+		t.Fatalf("errCommitUncertain lost: %v", err)
+	}
+}
+
+func TestIsReadOnlyTransaction(t *testing.T) {
+	if !isReadOnlyTransaction(&pgconn.PgError{Code: "25006"}) {
+		t.Fatal("read-only SQLSTATE not detected")
+	}
+	if !isReadOnlyTransaction(fmt.Errorf("commit: %w", &pgconn.PgError{Code: "25006"})) {
+		t.Fatal("wrapped read-only SQLSTATE not detected")
+	}
+	if isReadOnlyTransaction(&pgconn.PgError{Code: "23505"}) {
+		t.Fatal("unrelated SQLSTATE treated as read-only")
+	}
+	if isReadOnlyTransaction(errors.New("network error")) {
+		t.Fatal("non-PostgreSQL error treated as read-only")
 	}
 }
 

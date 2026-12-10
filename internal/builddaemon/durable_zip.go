@@ -62,7 +62,13 @@ func checkDirectoryBounds(r io.ReaderAt, size int64) error {
 	count := uint64(binary.LittleEndian.Uint16(end[10:]))
 	length := uint64(binary.LittleEndian.Uint32(end[12:]))
 	offset := uint64(binary.LittleEndian.Uint32(end[16:]))
-	if count == 65535 || length == 0xffffffff || offset == 0xffffffff {
+	// The switch condition must match archive/zip's reader exactly (go1.25
+	// reader.go readDirectoryEnd: records==0xffff || size==0xffff ||
+	// offset==0xffffffff). size==0xffff alone makes the standard reader load
+	// the ZIP64 end record — whose declared directory size goes straight into
+	// make() before any read — so the ZIP64 record must be validated here
+	// first. Anything the standard reader would mishandle is rejected.
+	if count == 65535 || length == 0xffff || length == 0xffffffff || offset == 0xffffffff {
 		pos := size - tailLen + int64(i)
 		var locator [20]byte
 		if pos < 20 {

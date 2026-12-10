@@ -43,8 +43,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if modes.routingRequired() && router == nil {
-		return fmt.Errorf("at least one routing target is required when a build mode enables routing")
+	if err := requireRoutingTargets(cfg.DurableEntry, modes, router); err != nil {
+		return err
 	}
 	runner, err := newRealBuildRunner(cfg.TLS)
 	if err != nil {

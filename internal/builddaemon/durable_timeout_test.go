@@ -27,6 +27,32 @@ type durableHTTPFixture struct {
 	admin       *pgx.Conn
 	schema      string
 	uploadSlots chan struct{}
+	server      *buildServer
+}
+
+// Accept routed modes at intake. The executor pins the target after reading the source context.
+func TestDurableEntryAcceptsRoutingMode(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	modes, err := parseBuildModes(`{"default_mode":{"concurrency":1},"production_mode":{"concurrency":1,"routingEnabled":true}}`, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server.modes = modes
+	resp, body, msg := compat.CreateBuild(f.client, compat.ZipBytes(map[string]string{"Dockerfile": "FROM scratch\n"}), map[string]string{"mode": "production_mode", "image": "registry.example.test/compat/routed:one", "image_type": "oci", "push": "false"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected create 202, got %d: %s: %s", resp.StatusCode, body, msg)
+	}
+	var created buildTaskView
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Mode != "production_mode" {
+		t.Fatalf("mode=%s", created.Mode)
+	}
+	// An empty target means routing has not run yet.
+	if created.RoutedTarget != "" {
+		t.Fatalf("routed_target must stay empty until the executor pins it: %q", created.RoutedTarget)
+	}
 }
 
 func newDurableHTTPFixture(t *testing.T) durableHTTPFixture {
@@ -92,7 +118,7 @@ func newDurableHTTPFixture(t *testing.T) durableHTTPFixture {
 	t.Cleanup(entry.Close)
 	token := compatToken
 	client := &compat.Client{BaseURL: entry.URL, Token: &token, HTTP: &http.Client{Timeout: 12 * time.Second}}
-	return durableHTTPFixture{client: client, store: store, files: files, admin: admin, schema: schema, uploadSlots: server.durable.slots}
+	return durableHTTPFixture{client: client, store: store, files: files, admin: admin, schema: schema, uploadSlots: server.durable.slots, server: server}
 }
 
 // Exercise the normal HTTP path with a live PostgreSQL transaction that never
@@ -332,3 +358,31 @@ func TestUnlimitedIntakeDoesNotWaitForWorkerCapacityLock(t *testing.T) {
 }
 
 const compatToken = "compat-suite-token"
+
+func TestSaturatedEntryKeepsHealthAndBuildLookupAvailable(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	resp, body, msg := compat.CreateBuild(f.client, compat.MetadataZip("registry.example.test/job:one"), map[string]string{"push": "false"})
+	var task buildTaskView
+	if msg != "" || resp.StatusCode != http.StatusAccepted || json.Unmarshal(body, &task) != nil || task.ID == "" {
+		t.Fatalf("create: %s %s", msg, body)
+	}
+	f.uploadSlots <- struct{}{}
+	defer func() { <-f.uploadSlots }()
+	for path, want := range map[string]int{
+		"/healthz": 200, "/v1/intake-ready": 503, "/v1/builds/" + task.ID: 200,
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, f.client.BaseURL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+compatToken)
+		res, err := f.client.HTTP.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("%s returned %d, want %d", path, res.StatusCode, want)
+		}
+	}
+}

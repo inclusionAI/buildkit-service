@@ -39,7 +39,6 @@ func newDaemonApp(run daemonRunner) *cli.App {
 			&cli.DurationFlag{Name: "durable-sync-wait-ttl", Value: 30 * time.Second, Usage: "cancel an unfinished synchronous build if its waiting HTTP owner stops renewing"},
 			&cli.DurationFlag{Name: "durable-max-build-time", Value: 24 * time.Hour, Usage: "maximum accepted build duration including queue, retries and Solve"},
 			&cli.DurationFlag{Name: "durable-upload-timeout", Value: 15 * time.Minute, Usage: "maximum wall clock for receiving a durable multipart request body"},
-			&cli.IntFlag{Name: "durable-min-sync-replicas", Usage: "minimum synchronously flushed PostgreSQL standbys required for durable intake"},
 			&cli.IntFlag{Name: "durable-upload-concurrency", Value: 8, Usage: "maximum uploads being received by this durable entry"},
 			&cli.IntFlag{Name: "db-max-conns", Usage: "maximum PostgreSQL pool connections per process; 0 keeps the library default"},
 			&cli.Int64Flag{Name: "input-budget-bytes", Usage: "input disk budget in bytes"},
@@ -129,7 +128,6 @@ func configFromCLI(c *cli.Context) builddaemon.Config {
 		cfg.DurableMaxQueuedBytes = c.Int64("durable-max-queued-bytes")
 		cfg.DurableUploadTimeout = c.Duration("durable-upload-timeout")
 		cfg.DurableMaxBuildTime = c.Duration("durable-max-build-time")
-		cfg.DurableMinSync = c.Int("durable-min-sync-replicas")
 		cfg.DurableEntry = c.Bool("durable-entry")
 		cfg.DurableScope = c.String("durable-scope")
 		cfg.DurableUploads = c.Int("durable-upload-concurrency")

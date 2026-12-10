@@ -73,7 +73,7 @@ func (in *executorInput) cleanup() {
 		durableDiagnosticf("remove executor input: %v\n", err)
 		return
 	}
-	in.budget.release(in.charge)
+	in.budget.releaseMaterialized(in.charge)
 	in.dir = ""
 }
 
@@ -142,6 +142,9 @@ func prepareExecutorInput(ctx context.Context, files executorInputStore, ref dur
 	if err = extractZipReader(archive, dest, charge, len(archive.File)); err != nil {
 		return nil, err
 	}
+	// The extracted tree is on disk now: statfs already reflects it, so the
+	// charged reservation must stop competing with free space twice.
+	budget.markMaterialized(charge)
 	if err = file.Close(); err != nil {
 		return nil, err
 	}

@@ -72,6 +72,10 @@ func verifyStageManifest(ctx context.Context, r remotes.Resolver, ref string, to
 	return nil
 }
 func checkRegistryBlob(ctx context.Context, c *http.Client, auth docker.Authorizer, target string, d v1.Descriptor) error {
+	turl, err := url.Parse(target)
+	if err != nil {
+		return err
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
 		if err != nil {
@@ -91,10 +95,43 @@ func checkRegistryBlob(ctx context.Context, c *http.Client, auth docker.Authoriz
 			}
 			continue
 		}
+		// Object-storage-backed registries answer blob HEADs with a single
+		// signed redirect and may omit Docker-Content-Digest on the redirect target.
+		// Follow exactly one same-scheme hop without credentials: the registry
+		// issued a signed URL for this digest path, so the byte length remains
+		// the verifiable property there and the digest header is only checked
+		// when the target echoes it.
+		if loc := resp.Header.Get("Location"); blobRedirectStatus(resp.StatusCode) && loc != "" {
+			u, err := url.Parse(loc)
+			if err != nil || u.Scheme != turl.Scheme || u.Host == "" || u.User != nil {
+				return fmt.Errorf("registry dependency %s: refusing redirect %d", d.Digest, resp.StatusCode)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodHead, loc, nil)
+			if err != nil {
+				return err
+			}
+			resp, err = c.Do(req)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if header := resp.Header.Get("Docker-Content-Digest"); header != "" && header != d.Digest.String() {
+				return fmt.Errorf("registry dependency %s: redirected HEAD reports digest %q", d.Digest, header)
+			}
+			if resp.StatusCode != http.StatusOK || resp.ContentLength != d.Size {
+				return fmt.Errorf("registry dependency %s: redirected HEAD status %d or size mismatch", d.Digest, resp.StatusCode)
+			}
+			return nil
+		}
 		if resp.StatusCode != http.StatusOK || resp.ContentLength != d.Size || resp.Header.Get("Docker-Content-Digest") != d.Digest.String() {
 			return fmt.Errorf("registry dependency %s: HEAD status %d or descriptor mismatch", d.Digest, resp.StatusCode)
 		}
 		return nil
 	}
 	return errors.New("could not authenticate registry dependency check")
+}
+
+func blobRedirectStatus(code int) bool {
+	return code == http.StatusMovedPermanently || code == http.StatusFound ||
+		code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
 }

@@ -67,9 +67,6 @@ func openDurableEntry(ctx context.Context, cfg Config) (*durableEntry, error) {
 	if cfg.DurableUploadTimeout <= 0 {
 		return nil, errors.New("durable-upload-timeout must be positive")
 	}
-	if cfg.DurableMinSync < 0 {
-		return nil, errors.New("durable-min-sync-replicas must be non-negative")
-	}
 	if cfg.AuthToken == "" || cfg.DurableScope == "" || cfg.DurableUploads < 1 {
 		return nil, errors.New("durable entry requires authentication, scope, and positive upload concurrency")
 	}
@@ -85,8 +82,8 @@ func openDurableEntry(ctx context.Context, cfg Config) (*durableEntry, error) {
 	entry := &durableEntry{
 		admission: &durable.Admission{
 			Store: store, Fleet: files, EntryScope: cfg.DurableScope, UploadTTL: time.Hour,
-			MinSyncReplicas: cfg.DurableMinSync, MaxQueuedBuilds: cfg.DurableMaxQueuedBuilds,
-			MaxQueuedBytes: cfg.DurableMaxQueuedBytes, MaxUploadBytes: limit, KeepTTL: cfg.KeepTTL, MaxDeadline: cfg.DurableMaxBuildTime,
+			MaxQueuedBuilds: cfg.DurableMaxQueuedBuilds,
+			MaxQueuedBytes:  cfg.DurableMaxQueuedBytes, MaxUploadBytes: limit, KeepTTL: cfg.KeepTTL, MaxDeadline: cfg.DurableMaxBuildTime,
 		},
 		files: files, slots: make(chan struct{}, cfg.DurableUploads), bodyLimit: limit,
 	}
@@ -183,13 +180,11 @@ func (s *buildServer) intakeAdmission() (bool, string) {
 func (s *buildServer) durableReady(c echo.Context) error {
 	if blocked, reason := s.intakeAdmission(); blocked {
 		c.Response().Header().Set("X-Buildkit-Admission", reason)
+		c.Response().Header().Set(echo.HeaderConnection, "close")
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
 	defer cancel()
-	if err := s.durable.admission.Store.HTTPIntakeReady(ctx, s.cfg.DurableMinSync); err != nil {
-		return durableHTTPError(c, err)
-	}
 	if err := s.durable.admission.Store.QueueReady(ctx, s.cfg.DurableMaxQueuedBuilds, s.cfg.DurableMaxQueuedBytes); err != nil {
 		return durableHTTPError(c, err)
 	}
@@ -303,12 +298,17 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 	defer s.submitting.Add(-1)
 	if blocked, reason := s.intakeAdmission(); blocked {
 		c.Response().Header().Set("X-Buildkit-Admission", reason)
+		// A keep-alive connection pinned to this draining Pod would keep hitting
+		// 503 until the drain window closes; close it so the client reconnects
+		// to a healthy Pod instead.
+		c.Response().Header().Set(echo.HeaderConnection, "close")
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
 	select {
 	case d.slots <- struct{}{}:
 	default:
 		c.Response().Header().Set("X-Buildkit-Admission", "upload-slots")
+		c.Response().Header().Set(echo.HeaderConnection, "close")
 		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
 	}
 	held := true
@@ -339,14 +339,6 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 			_ = r.Body.Close()
 		}
 	}()
-	if s.cfg.DurableMinSync > 0 {
-		probe, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		err := d.admission.Store.HTTPIntakeReady(probe, s.cfg.DurableMinSync)
-		cancel()
-		if err != nil {
-			return durableHTTPError(c, err)
-		}
-	}
 	if r.ContentLength > d.bodyLimit {
 		return durableHTTPError(c, &submitInputError{413, "build input exceeds the configured limit"})
 	}
@@ -399,12 +391,12 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 		if err != nil {
 			return badInput(err.Error())
 		}
-		mode, mc, err := s.modes.resolve(value("mode"))
+		// Routing-enabled modes are accepted: the executor derives the same v1
+		// source-context digest from the extracted tree and pins the target
+		// before any Solve (routeBuild); the entry never extracts the archive.
+		mode, _, err := s.modes.resolve(value("mode"))
 		if err != nil {
 			return badInput(err.Error())
-		}
-		if mc.RoutingEnabled {
-			return badInput("routed modes are unavailable on the durable entry")
 		}
 		req.Mode = mode
 		opts := httpBuildOptions{Target: strings.TrimSpace(value("target")), BuildArgs: parseBuildArgs(r), NoCache: queryBool(value("no_cache"))}
@@ -568,24 +560,42 @@ func (s *buildServer) durableCancel(c echo.Context) error {
 func (s *buildServer) durableList(c echo.Context) error {
 	w := c.Response()
 	w.Header().Set("Content-Type", "application/json")
+	store := s.durable.admission.Store
+	scope := s.durable.admission.EntryScope
+	// Pages are fully materialized server-side and the PostgreSQL connection is
+	// released between them: a slow client's response write speed must not pin
+	// a pooled connection for the whole list (the E4 entry write outage).
+	// The response keeps v1's unbounded JSON array semantics.
+	after, afterID := time.Time{}, ""
 	first := true
-	err := s.durable.admission.Store.VisitBuilds(c.Request().Context(), s.durable.admission.EntryScope, func(rec *durable.BuildRecord) error {
-		separator := ","
-		if first {
-			separator = "["
-			first = false
-		}
-		if _, err := io.WriteString(w, separator); err != nil {
+	for {
+		page, err := store.ListBuildPage(c.Request().Context(), scope, after, afterID, 500)
+		if err != nil {
+			if !w.Committed {
+				return durableHTTPError(c, err)
+			}
 			return err
 		}
-		return json.NewEncoder(w).Encode(durableView(rec))
-	})
-	if err != nil {
-		if !w.Committed {
-			return durableHTTPError(c, err)
+		for _, rec := range page {
+			separator := ","
+			if first {
+				separator = "["
+				first = false
+			}
+			if _, err := io.WriteString(w, separator); err != nil {
+				return err
+			}
+			if err := json.NewEncoder(w).Encode(durableView(rec)); err != nil {
+				return err
+			}
 		}
-		return err
+		if len(page) < 500 {
+			break
+		}
+		last := page[len(page)-1]
+		after, afterID = last.CreatedAt, last.ID
 	}
+	var err error
 	if first {
 		_, err = io.WriteString(w, "[]\n")
 	} else {

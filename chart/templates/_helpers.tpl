@@ -128,7 +128,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- range $order -}}
 {{- $entry := get $entries . -}}
-{{- $rules = append $rules (printf "%s=%s" . (join "|" (get $entry "targets"))) -}}
+{{- $rules = append $rules (printf "%s=%s" . (join "|" (concat (get $entry "targets") ($daemon.blobRedirectHosts | default list)))) -}}
 {{- end -}}
 {{- join ";" $rules -}}
 {{- end -}}

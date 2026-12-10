@@ -48,7 +48,6 @@ type Admission struct {
 	MaxQueuedBytes  int64
 	MaxUploadBytes  int64
 	KeepTTL         time.Duration
-	MinSyncReplicas int
 	Store           *Store
 	Fleet           ObjectStore
 	EntryScope      string
@@ -158,28 +157,37 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 		return nil, FileRef{}, ErrBuildDeadlineTooLong
 	}
 
-	if req.RoutedTarget == "" {
-		req.RoutedTarget = req.Image
-	}
+	// routed_target stays empty at submission: empty means "not routed yet".
+	// The executor pins the target after extracting the context (routeBuild),
+	// and publication/recovery resolve the target through
+	// COALESCE(NULLIF(routed_target,''), image).
 	rec, err := a.Store.CommitUpload(ctx, UploadCommit{
 		SyncWaitToken: req.SyncWaitToken, SyncWaitTTL: req.SyncWaitTTL,
-		KeepTTL:         &a.KeepTTL,
-		MinSyncReplicas: a.MinSyncReplicas,
-		BuildID:         buildID,
-		StoreID:         ref.StoreID,
-		Options:         req.Options,
-		ActualBytes:     ref.Bytes,
-		SHA256:          ref.SHA256,
-		Image:           req.Image,
-		RoutedTarget:    req.RoutedTarget,
-		Mode:            req.Mode,
-		ImageType:       req.ImageType,
-		Push:            req.Push,
-		EntryScope:      a.EntryScope,
-		Deadline:        deadline,
+		KeepTTL:      &a.KeepTTL,
+		BuildID:      buildID,
+		StoreID:      ref.StoreID,
+		Options:      req.Options,
+		ActualBytes:  ref.Bytes,
+		SHA256:       ref.SHA256,
+		Image:        req.Image,
+		RoutedTarget: req.RoutedTarget,
+		Mode:         req.Mode,
+		ImageType:    req.ImageType,
+		Push:         req.Push,
+		EntryScope:   a.EntryScope,
+		Deadline:     deadline,
 	})
 	if err != nil {
-		abandon = !errors.Is(err, errCommitUncertain)
+		if errors.Is(err, errCommitUncertain) {
+			// The COMMIT reply was lost; the row may already be visible. Reconcile
+			// before abandoning so a successful commit is not reported as failure
+			// and an uncommitted staging reservation is not leaked.
+			if rec, getErr := a.Store.GetBuild(ctx, a.EntryScope, buildID); getErr == nil && rec != nil {
+				abandon = false
+				return rec, ref, nil
+			}
+		}
+		abandon = true
 		return nil, FileRef{}, err
 	}
 	abandon = false

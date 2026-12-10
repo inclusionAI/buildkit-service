@@ -8,20 +8,78 @@ import (
 	"errors"
 	"fmt"
 	"github.com/inclusionAI/buildkit-service/internal/durable"
-	"sync/atomic"
-
-	errdefs "github.com/containerd/errdefs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	docker "github.com/containerd/containerd/v2/core/remotes/docker"
+	errdefs "github.com/containerd/errdefs"
 	"github.com/opencontainers/go-digest"
 	spec "github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+// A signed blob redirect may omit the digest header. Verify the length and any digest supplied.
+func TestRegistryBlobFollowsSingleSignedRedirect(t *testing.T) {
+	blob := []byte("redirected-blob")
+	desc := v1.Descriptor{MediaType: v1.MediaTypeImageLayer, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	auth := docker.NewDockerAuthorizer()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, tc := range []struct {
+		name      string
+		length    string
+		digestHdr string
+		location  func(target string) string
+		wantErr   string
+	}{
+		{"signed target without digest header", strconv.FormatInt(desc.Size, 10), "", nil, ""},
+		{"size mismatch on target", "12", "", nil, "size mismatch"},
+		{"wrong digest header on target", strconv.FormatInt(desc.Size, 10), digest.FromString("other").String(), nil, "reports digest"},
+		{"scheme downgrade refused", strconv.FormatInt(desc.Size, 10), "", func(string) string { return "https://oss.example.test/signed" }, "refusing redirect"},
+		{"redirect without location", strconv.FormatInt(desc.Size, 10), "", func(string) string { return "" }, "status 307"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead {
+					t.Errorf("signed target got %s", r.Method)
+				}
+				if r.Header.Get("Authorization") != "" {
+					t.Errorf("signed target must not carry credentials")
+				}
+				w.Header().Set("Content-Length", tc.length)
+				if tc.digestHdr != "" {
+					w.Header().Set("Docker-Content-Digest", tc.digestHdr)
+				}
+			}))
+			defer target.Close()
+			loc := target.URL + "/signed/blob"
+			if tc.location != nil {
+				loc = tc.location(target.URL)
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if loc != "" {
+					w.Header().Set("Location", loc)
+				}
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			defer origin.Close()
+			host := strings.TrimPrefix(origin.URL, "http://")
+			u := "http://" + host + "/v2/pilot/img/blobs/" + desc.Digest.String()
+			err := checkRegistryBlob(t.Context(), client, auth, u, desc)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("signed redirect must verify: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err=%v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
 
 func TestOversizedPrivateManifestIsNotAnAbsentAttempt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -169,5 +227,47 @@ func TestStageValidationSharesRegistryToken(t *testing.T) {
 	}
 	if tokenRequests.Load() != 1 || blobChecks.Load() != 1 {
 		t.Fatalf("token transactions=%d, verified blobs=%d; want one of each", tokenRequests.Load(), blobChecks.Load())
+	}
+}
+
+// Redirect targets must pass the configured host allowlist.
+func TestRegistryBlobFollowsRedirectToWhitelistedOSSHost(t *testing.T) {
+	blob := []byte("oss-redirected-blob")
+	desc := v1.Descriptor{MediaType: v1.MediaTypeImageLayer, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	auth := docker.NewDockerAuthorizer()
+	ossHost := "bucket.oss-cn-zhangjiakou-internal.aliyuncs.com"
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+	}))
+	defer target.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://"+ossHost+"/signed/blob")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	turl, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ourl, err := url.Parse(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originHost := strings.TrimPrefix(origin.URL, "https://")
+	base := &hostMapTransport{hosts: map[string]string{ossHost: turl.Host, originHost: ourl.Host}, base: origin.Client().Transport}
+	newClient := func(rules map[string]struct{}) *http.Client {
+		return &http.Client{
+			Transport:     &registryCheckTransport{base: base, allowedHosts: rules, registryHost: originHost},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	u := "https://" + originHost + "/v2/pilot/img/blobs/" + desc.Digest.String()
+	allowed := newClient(map[string]struct{}{originHost: {}, "*.oss-*.aliyuncs.com": {}})
+	if err := checkRegistryBlob(t.Context(), allowed, auth, u, desc); err != nil {
+		t.Fatalf("whitelisted OSS redirect must verify: %v", err)
+	}
+	refused := newClient(map[string]struct{}{originHost: {}})
+	if err := checkRegistryBlob(t.Context(), refused, auth, u, desc); err == nil || !strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("missing OSS whitelist err=%v", err)
 	}
 }

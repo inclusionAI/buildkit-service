@@ -206,3 +206,39 @@ func (b *boundedFileStore) Read(p []byte) (int, error) {
 	return b.f.Read(p)
 }
 func (b *boundedFileStore) Close() error { return b.f.Close() }
+
+func TestDiskBudgetMaterializedNotCountedTwice(t *testing.T) {
+	b := &diskBudget{}
+	root := t.TempDir()
+	if err := b.reserve(root, 8<<20, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if b.held != 1<<20 || b.materialized != 0 {
+		t.Fatalf("held=%d materialized=%d", b.held, b.materialized)
+	}
+	b.markMaterialized(1 << 20)
+	if b.materialized != 1<<20 {
+		t.Fatalf("materialized=%d", b.materialized)
+	}
+	// Extracted bytes are on disk: an unrelated in-flight reservation must not
+	// compete with them twice. The invariant stays observable here.
+	if err := b.reserve(root, 8<<20, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if b.held != 2<<20 {
+		t.Fatalf("held=%d", b.held)
+	}
+	b.releaseMaterialized(1 << 20)
+	if b.held != 1<<20 || b.materialized != 0 {
+		t.Fatalf("held=%d materialized=%d", b.held, b.materialized)
+	}
+	// Defensive clamp: a failed extraction releases bytes never marked, and
+	// the free-space formula must stay conservative, not turn negative.
+	b.releaseMaterialized(4 << 20)
+	if b.materialized < 0 {
+		t.Fatalf("materialized=%d", b.materialized)
+	}
+	if err := b.reserve(root, 8<<20, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+}

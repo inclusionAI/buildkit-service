@@ -11,6 +11,10 @@ var ErrQueueFull = errors.New("build queue capacity exhausted")
 var ErrQueueInputTooLarge = errors.New("input exceeds the available per-request or queue maximum")
 var errCommitUncertain = errors.New("task commit outcome uncertain")
 
+type syncQuery interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 // Admission reservations count before bytes arrive. One SQL snapshot observes
 // each conversion of a staging reservation into a live job. Its slot and
 // actual ZIP bytes stay charged across execution and requeue until terminal.

@@ -3,9 +3,6 @@ package durable
 import (
 	"context"
 	"errors"
-	"regexp"
-	"strconv"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -55,57 +52,4 @@ func (s *Store) HTTPLogTail(ctx context.Context, entryScope, id string, limit in
 		total += ref.Bytes
 	}
 	return chunks, total, rows.Err()
-}
-
-// HTTPIntakeReady checks that this PostgreSQL endpoint can serve writes.
-func (s *Store) HTTPIntakeReady(ctx context.Context, minSync int) error {
-	var writable bool
-	if err := s.pool.QueryRow(ctx, `SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'`).Scan(&writable); err != nil {
-		return err
-	}
-	if !writable {
-		return errors.New("build database is read-only")
-	}
-	return checkHTTPSyncReplicas(ctx, s.pool, minSync)
-}
-
-type syncQuery interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-var pgStandbyCount = regexp.MustCompile(`(?i)^\s*(?:(?:ANY|FIRST)\s+)?([0-9]+)\s*\(`)
-
-// PostgreSQL accepts standbys by priority (FIRST) or by quorum (ANY).
-// The historical list syntax ("s1,s2" or "*") requires one acknowledgement.
-// Count both the configured acknowledgement requirement and the eligible
-// streaming standbys: a quorum ANY 1 (a,b) reports both rows as quorum.
-func configuredSyncCount(setting string) int {
-	if strings.TrimSpace(setting) == "" {
-		return 0
-	}
-	matches := pgStandbyCount.FindStringSubmatch(setting)
-	if matches == nil {
-		return 1
-	}
-	count, err := strconv.Atoi(matches[1])
-	if err != nil {
-		return 0
-	}
-	return count
-}
-func checkHTTPSyncReplicas(ctx context.Context, q syncQuery, minimum int) error {
-	if minimum == 0 {
-		return nil
-	}
-	var setting string
-	var streaming int
-	if err := q.QueryRow(ctx, `SELECT current_setting('synchronous_standby_names'),
-		count(*) FILTER (WHERE state='streaming' AND sync_state IN ('sync','quorum') AND flush_lsn IS NOT NULL)
-		FROM pg_stat_replication`).Scan(&setting, &streaming); err != nil {
-		return err
-	}
-	if configuredSyncCount(setting) < minimum || streaming < minimum {
-		return errors.New("insufficient synchronous PostgreSQL standbys")
-	}
-	return nil
 }

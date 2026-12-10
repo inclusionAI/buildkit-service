@@ -68,6 +68,23 @@ func withCurrent(ctx context.Context, tx pgx.Tx, l *ExecutionLease, allowCancele
 	return b, nil
 }
 
+// Pin the push registry for routing-enabled modes. The executor derives the
+// v1 scheduling digest from the extracted context and persists the target so
+// publication and every later claim or recovery reuse it instead of re-routing.
+func (s *Store) UpdateRoutedTarget(ctx context.Context, l *ExecutionLease, target string) error {
+	if target == "" {
+		return errors.New("empty routed target")
+	}
+	return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		b, err := withCurrent(ctx, tx, l, false)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE builds SET routed_target=$2 WHERE id=$1`, b.id, target)
+		return err
+	})
+}
+
 func (l *ExecutionLease) SolveRef(stage string) string {
 	return solveRef(l.Build.ID, l.Generation, stage)
 }

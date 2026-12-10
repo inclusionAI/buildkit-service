@@ -172,7 +172,7 @@ func (w *limitedLogWriter) Write(data []byte) (int, error) {
 }
 
 func validateBuildArchivePath(name string) error {
-	if name == "" || strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
+	if name == "" || strings.HasPrefix(name, "/") || filepath.IsAbs(name) || strings.ContainsRune(name, 0) {
 		return fmt.Errorf("invalid zip path %q", name)
 	}
 	clean := filepath.Clean(filepath.FromSlash(name))

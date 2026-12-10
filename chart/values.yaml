@@ -1317,6 +1317,46 @@ observability:
     enabled: false
     labels:
       grafana_dashboard: "1"
+# In-cluster PostgreSQL HA through CloudNativePG. Install the CNPG operator
+# and its CRDs before enabling this section; the operator itself is not part of
+# this chart. The Cluster below uses the durable control-plane node pool.
+postgresql:
+  enabled: false
+  clusterName: durable-pg
+  instances: 3
+  imageName: ""            # internal mirror of the CNPG PostgreSQL image; required when enabled
+  database: durable
+  owner: durable
+  minSyncReplicas: 1
+  maxSyncReplicas: 1
+  maxConnections: "300"
+  sharedBuffers: "4GB"
+  effectiveCacheSize: "12GB"
+  storage:
+    size: 200Gi
+    storageClassName: ""
+  resources:
+    requests: {cpu: "4", memory: 16Gi}
+    limits: {cpu: "4", memory: 16Gi}
+  affinity:
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: required   # required for production; preferred for single-node smoke tests.
+    nodeSelector:
+      buildkit-service.io/pool: control-plane
+    tolerations:
+      - key: buildkit-service.io/pool
+        operator: Equal
+        value: control-plane
+        effect: NoSchedule
+  monitoring:
+    enablePodMonitor: false
+  backup:
+    enabled: false
+    destinationPath: ""
+    endpointURL: ""
+    secretName: ""
+
+# Independent durable execution control plane. Existing workloads keep their own switches.
 durableExecution:
   enabled: false
   daemonImage: ""       # Contains buildctl-daemon, sh and curl.
@@ -1324,7 +1364,20 @@ durableExecution:
   secretName: ""        # Keys: database-url, api-token, shard-token
   scope: durable
   defaultMode: default_mode
+  # Per-mode settings shared by the entry and executor. Concurrency values are
+  # validated for parse parity with the v1 daemon; the durable executor's own
+  # --executor-concurrency governs attempts. routingEnabled marks modes whose
+  # push registry the executor selects by rendezvous hashing of the complete
+  # source-context SHA-256 (same digest and targets as the v1 daemon).
+  modes: {}
+  # Registry prefixes used by modes with routingEnabled=true (2-32 unique
+  # entries), for example acr.example.com/akernel. The executor pins the routed
+  # target on the build before Solve; publication and recovery reuse it. Push
+  # credentials for the routed registries come from dockerConfigSecret.
+  routingTargets: []
   pool: durable
+  # Allowed hosts for signed, credential-free blob HEAD redirects.
+  blobRedirectHosts: ["*.oss-*.aliyuncs.com"]
   # Label and taint the dedicated control-plane nodes with this key/value.
   nodeSelector: {buildkit-service.io/pool: control-plane}
   tolerations:
@@ -1334,6 +1387,8 @@ durableExecution:
     replicas: 3
     uploadConcurrency: 256
     dbMaxConns: 10       # PostgreSQL pool connections per entry Pod; 0 keeps the library default.
+    maxQueuedBuilds: 0
+    maxQueuedBytes: 0
     resources:
       requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}
       limits: {cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi}

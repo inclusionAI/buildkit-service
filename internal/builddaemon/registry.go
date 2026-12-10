@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -250,7 +251,8 @@ type registryCheckTransport struct {
 
 func (t *registryCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	requestHost := normalizeRegistryHost(req.URL.Host)
-	if _, ok := t.allowedHosts[requestHost]; !ok {
+	_, exact := t.allowedHosts[requestHost]
+	if !exact && (req.Method != http.MethodHead || req.URL.User != nil || req.Header.Get("Authorization") != "" || !t.allowsHost(requestHost)) {
 		return nil, fmt.Errorf("registry check refuses request to untrusted host %q", requestHost)
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
@@ -295,4 +297,21 @@ func registryUsesPlainHTTP(registry string) bool {
 		host = parsedHost
 	}
 	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// allowsHost accepts exact rule hosts plus wildcard entries such as
+// "*.oss-*.aliyuncs.com": Alibaba Cloud ACR answers blob HEADs with signed
+// redirects to region-specific OSS endpoints, which cannot be enumerated as
+// exact hosts. A wildcard match stays read-only (HEAD-only dependency checks)
+// and covers only the object-storage suffix the signed URLs live under.
+func (t *registryCheckTransport) allowsHost(host string) bool {
+	if _, ok := t.allowedHosts[host]; ok {
+		return true
+	}
+	for pattern := range t.allowedHosts {
+		if ok, err := path.Match(pattern, host); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }

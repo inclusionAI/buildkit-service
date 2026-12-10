@@ -17,6 +17,7 @@ var errDiskBusy = errors.New("build input disk budget exhausted")
 // ephemeral storage that statfs cannot attribute to a Kubernetes container.
 type diskBudget struct {
 	mu           sync.Mutex
+	materialized int64
 	held         int64
 	rejected     uint64
 	uploaded     uint64
@@ -42,13 +43,50 @@ func (b *diskBudget) reserve(path string, limit, n int64) error {
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return err
 	}
-	// Conservative when existing reservations have already materialized.
-	if uint64(n+b.held) > uint64(stat.Bavail)*uint64(stat.Bsize) {
+	// Reservations that have not materialized yet compete with the new one for
+	// free space; materialized ones are already reflected in statfs and must
+	// not be counted a second time. Clamping keeps a future call-site that
+	// violates the materialized<=held invariant conservative, never permissive.
+	unmaterialized := b.held - b.materialized
+	if unmaterialized < 0 {
+		unmaterialized = 0
+	}
+	if uint64(n+unmaterialized) > uint64(stat.Bavail)*uint64(stat.Bsize) {
 		b.rejected++
 		return errDiskBusy
 	}
 	b.held += n
 	return nil
+}
+
+// Mark reserved bytes as present on disk: statfs already accounts for them,
+// so they must not be added to the free-space check a second time.
+func (b *diskBudget) markMaterialized(n int64) {
+	if n < 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.materialized += n
+	if b.materialized > b.held {
+		b.materialized = b.held
+	}
+}
+
+// Release a reservation whose bytes have been removed from disk again. A
+// clamped materialized counter only keeps the statfs formula conservative.
+func (b *diskBudget) releaseMaterialized(n int64) {
+	if n < 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held -= n
+	if n > b.materialized {
+		b.materialized = 0
+		return
+	}
+	b.materialized -= n
 }
 
 func (b *diskBudget) release(n int64) {

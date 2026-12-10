@@ -3,11 +3,14 @@ package builddaemon
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -244,5 +247,55 @@ func TestIntakeAdmissionReasons(t *testing.T) {
 	unreadable := &buildServer{cfg: Config{WorkDir: filepath.Join(base, "file", ".draining")}, durable: &durableEntry{slots: make(chan struct{}, 1)}}
 	if blocked, reason := unreadable.intakeAdmission(); !blocked || reason != "intake-state-error" {
 		t.Fatalf("state error: blocked=%t reason=%q", blocked, reason)
+	}
+}
+
+// A draining entry closes the connection so the next request can reach a healthy replica.
+func TestDurableDrainingSubmitClosesConnection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".draining"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The admission gate rejects before any database or storage access, so a
+	// store-less server exercises the exact draining response path.
+	durable := &buildServer{cfg: Config{WorkDir: dir}, durable: &durableEntry{slots: make(chan struct{}, 1)}}
+	assertDrainingForcesNewConnection(t, httptest.NewServer(durable.routes()))
+	v1 := newTestServer(t, "", &fakeRunner{})
+	if err := os.WriteFile(filepath.Join(v1.cfg.WorkDir, ".draining"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertDrainingForcesNewConnection(t, httptest.NewServer(v1.routes()))
+}
+
+func assertDrainingForcesNewConnection(t *testing.T, h *httptest.Server) {
+	t.Helper()
+	defer h.Close()
+	client := &http.Client{}
+	var reused []bool
+	for i := 0; i < 2; i++ {
+		body, ct := multipartZipRequest(t, map[string]string{"image": "example.com/ns/repo:tag"}, map[string]string{"Dockerfile": "FROM scratch"})
+		trace := &httptrace.ClientTrace{GotConn: func(ci httptrace.GotConnInfo) { reused = append(reused, ci.Reused) }}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodPost, h.URL+"/v1/builds", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", ct)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d", resp.StatusCode)
+		}
+	}
+	if len(reused) != 2 || reused[0] {
+		t.Fatalf("connection trace=%v", reused)
+	}
+	if reused[1] {
+		t.Fatal("draining 503 must close the keep-alive connection: the next request reused it")
 	}
 }

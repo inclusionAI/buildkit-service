@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,6 +27,8 @@ type executorConfig struct {
 	repository, tagPrefix, publisherConfig                 string
 	concurrency, publicationConcurrency, exportConcurrency int
 	ttl, poll, drain                                       time.Duration
+	modesJSON, defaultMode, routingTargetsJSON             string
+	healthzAddr                                            string
 }
 
 func ExecutorFlags() []cli.Flag {
@@ -39,6 +43,7 @@ func ExecutorFlags() []cli.Flag {
 		&cli.StringFlag{Name: "executor-pool", Usage: "shared worker pool identity for all participating executors"},
 		&cli.StringFlag{Name: "executor-workers-json", EnvVars: []string{"BUILDCTL_EXECUTOR_WORKERS"}, Usage: "trusted inventory of uid, node, addr, node_limit, worker_limit and optional node_ip"},
 		&cli.IntFlag{Name: "executor-concurrency", Value: 1, Usage: "maximum active attempts in this executor process"},
+		&cli.StringFlag{Name: "executor-healthz-addr", Usage: "localhost HTTP address for a minimal liveness endpoint; empty disables the listener"},
 		&cli.DurationFlag{Name: "executor-lease-ttl", Value: 15 * time.Second, Usage: "lease duration; renewed at one third of this interval"},
 		&cli.DurationFlag{Name: "executor-drain-timeout", Value: 20 * time.Second, Usage: "grace for active attempts to finish after SIGTERM before lease recovery"},
 		&cli.DurationFlag{Name: "executor-poll", Value: 500 * time.Millisecond, Usage: "queue poll interval"},
@@ -51,6 +56,8 @@ func ExecutorConfigFromCLI(c *cli.Context) executorConfig {
 		ttl: c.Duration("executor-lease-ttl"), poll: c.Duration("executor-poll"), drain: c.Duration("executor-drain-timeout"),
 		repository: c.String("executor-publish-repository"), tagPrefix: c.String("executor-publish-tag-prefix"),
 		exportConcurrency: c.Int("executor-export-concurrency"), publisherConfig: c.String("publication-docker-config"), publicationConcurrency: c.Int("executor-publication-concurrency"),
+		modesJSON: c.String("modes-json"), defaultMode: c.String("default-mode"), routingTargetsJSON: c.String("routing-targets-json"),
+		healthzAddr: c.String("executor-healthz-addr"),
 	}
 	// Only use explicitly configured discovery; the legacy daemon service is unrelated to a durable pool.
 	if c.IsSet("buildkitd-addr") {
@@ -67,6 +74,7 @@ type executorStore interface {
 	PublicationForExecution(context.Context, *durable.ExecutionLease) (durable.Publication, error)
 	AdvancePublication(context.Context, durable.Publication, bool) (bool, error)
 	StartSolve(context.Context, *durable.ExecutionLease, string) error
+	UpdateRoutedTarget(context.Context, *durable.ExecutionLease, string) error
 	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string) error
 	ObserveExecutionSolve(context.Context, *durable.ExecutionLease, string, string) error
 	CompleteExecutionOCI(context.Context, *durable.ExecutionLease) error
@@ -110,6 +118,8 @@ type buildExecutor struct {
 	publicationSlots chan struct{}
 	exportSlots      chan struct{}
 	registryWindow   *registryWindow
+	modes            *buildModes
+	router           *registryTargetRouter
 }
 
 func runDurableExecutor(ctx context.Context, cfg Config) error {
@@ -119,6 +129,33 @@ func runDurableExecutor(ctx context.Context, cfg Config) error {
 	}
 	if e.pool == "" || cfg.DurableScope == "" || cfg.WorkDir == "" || cfg.InputBudget <= 0 || cfg.MaxConcurrency < 1 || e.concurrency < 1 || e.concurrency > cfg.MaxConcurrency || e.ttl < time.Second || e.drain < 0 || e.poll < 10*time.Millisecond {
 		return errors.New("durable-executor requires a scope, pool, positive work budget, local and shared concurrency, lease >= 1s and poll >= 10ms")
+	}
+	// The same --modes-json as the entry decides which claimed build modes
+	// require source-context routing; --routing-targets-json supplies the
+	// registries. Parsing here fails the executor startup on configuration drift.
+	modes, err := parseBuildModes(e.modesJSON, e.defaultMode, 0)
+	if err != nil {
+		return err
+	}
+	router, err := parseRoutingTargets(e.routingTargetsJSON)
+	if err != nil {
+		return err
+	}
+	// The executor is the role that routes: a routing-enabled mode without
+	// targets must fail the rollout at startup instead of failing builds one
+	// by one after extraction.
+	if err := requireRoutingTargets(false, modes, router); err != nil {
+		return err
+	}
+	if e.healthzAddr != "" {
+		ln, err := net.Listen("tcp", e.healthzAddr)
+		if err != nil {
+			return fmt.Errorf("executor healthz listener: %w", err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		go func() { _ = http.Serve(ln, mux) }()
+		defer ln.Close()
 	}
 	pool, ids, err := executorInventory(e.pool, e.inventory, cfg.MaxConcurrency)
 	if err != nil {
@@ -149,7 +186,7 @@ func runDurableExecutor(ctx context.Context, cfg Config) error {
 		return err
 	}
 	addrPool := newAddrPool(nil, 1)
-	x := &buildExecutor{cfg: cfg, owner: owner, store: store, files: files, runner: runner, pool: addrPool, workerIDs: ids}
+	x := &buildExecutor{cfg: cfg, owner: owner, store: store, files: files, runner: runner, pool: addrPool, workerIDs: ids, modes: modes, router: router}
 	if e.repository != "" {
 		if e.publicationConcurrency < 1 {
 			return errors.New("executor-publication-concurrency must be positive")
@@ -207,6 +244,15 @@ func runDurableExecutor(ctx context.Context, cfg Config) error {
 }
 
 func executorInventory(name, raw string, limit int) (durable.ExecutorPool, map[string]string, error) {
+	// The chart passes the workers inventory as a ConfigMap-mounted file path;
+	// a direct JSON literal keeps the CLI form working for local runs and tests.
+	if strings.HasPrefix(raw, "/") {
+		data, err := os.ReadFile(raw)
+		if err != nil {
+			return durable.ExecutorPool{}, nil, fmt.Errorf("read executor workers file: %w", err)
+		}
+		raw = string(data)
+	}
 	var entries []struct {
 		UID         string `json:"uid"`
 		Node        string `json:"node"`
@@ -470,7 +516,16 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		return executionResult{outcome: durable.ExecutionFailed, err: err}
 	}
 	defer input.cleanup()
-	steps := durableBuildSteps(firstNonEmpty(b.RoutedTarget, b.Image), b.ImageType, b.Push)
+	if _, err := x.routeBuild(ctx, l, input.contextDir); err != nil {
+		if errors.Is(err, errRouteConfig) {
+			return executionResult{outcome: durable.ExecutionFailed, err: err}
+		}
+		// Transient routing errors (database blips, lost leases) must not end
+		// the build: like a failed Solve start, drop the lease so the reaper
+		// re-schedules the build on a fresh generation.
+		return executionResult{err: err}
+	}
+	steps := durableBuildSteps(firstNonEmpty(l.Build.RoutedTarget, b.Image), b.ImageType, b.Push)
 	for _, step := range steps {
 		if l.CompletedOCI && step.Format == imageTypeOCI && b.ImageType == imageTypeBoth {
 			continue
@@ -579,6 +634,51 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		}
 	}
 	return executionResult{outcome: durable.ExecutionSucceeded}
+}
+
+// errRouteConfig marks routing failures that retrying on a fresh generation
+// cannot fix: mode resolution drift or missing routing targets.
+var errRouteConfig = errors.New("routed mode configuration error")
+
+// routeBuild pins the push registry for routing-enabled modes. v1 routes at
+// submission from the complete source-context SHA-256 of the extracted tree;
+// the durable executor derives the same digest from the same tree through the
+// shared extractZip and findBuildContext, so identical contexts route
+// identically on both architectures. The target persists on the build before
+// any Solve, and later claims or recovery reuse it instead of re-routing.
+func (x *buildExecutor) routeBuild(ctx context.Context, l *durable.ExecutionLease, contextDir string) (string, error) {
+	// Empty means unrouted: the entry never prefills the field, so any pinned
+	// value — even one equal to the image — is authoritative and must not be
+	// recomputed on later generations.
+	if l.Build.RoutedTarget != "" {
+		return l.Build.RoutedTarget, nil // An earlier generation already routed this build.
+	}
+	if x.modes == nil {
+		return "", nil // Unconfigured registries (tests only) keep the legacy target.
+	}
+	_, modeCfg, err := x.modes.resolve(l.Build.Mode)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve build mode: %v", errRouteConfig, err)
+	}
+	if !modeCfg.RoutingEnabled {
+		return "", nil
+	}
+	if x.router == nil {
+		return "", fmt.Errorf("%w: mode requires routing but no ACR routing targets are configured", errRouteConfig)
+	}
+	digest, err := sourceContextContentHash(contextDir)
+	if err != nil {
+		return "", fmt.Errorf("route build: %w", err)
+	}
+	target, err := x.router.Route(l.Build.Image, strings.TrimPrefix(digest, "source:"))
+	if err != nil {
+		return "", fmt.Errorf("%w: route build: %v", errRouteConfig, err)
+	}
+	if err := x.store.UpdateRoutedTarget(ctx, l, target); err != nil {
+		return "", err // Transient database or lease errors stay retryable.
+	}
+	l.Build.RoutedTarget = target
+	return target, nil
 }
 
 func (x *buildExecutor) solveWithObservation(ctx context.Context, lease *durable.ExecutionLease, req buildRunRequest, fingerprint string, logs io.Writer) (map[string]string, error) {

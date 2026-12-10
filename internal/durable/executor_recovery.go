@@ -3,6 +3,7 @@ package durable
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,32 +12,69 @@ import (
 // Reap this executor's eligible jobs. Recoverable push attempts first probe
 // their private registry references in ExpiredPush. A lost preparing owner
 // costs no Solve. Outstanding RPCs become suspect capacity until reconciled.
+// Scan each expiration predicate separately so PostgreSQL can use its partial index. Merge both ordered streams by (ord, id). A bound database timestamp supplies a stable cutoff and lets the planner estimate selectivity. Lease expiry is capped by the deadline, so ordering by lease_until matches the index.
+const reapLeaseCandidatesSQL = `SELECT id,lease_until FROM builds WHERE entry_scope=$1 AND (NOT push OR $2) AND NOT publishing
+ AND execution_owner IS NOT NULL AND lease_until<=$4
+ AND NOT (push AND deadline_at>$4 AND cancel_requested_at IS NULL
+ AND EXISTS(SELECT 1 FROM execution_solves e WHERE e.build_id=builds.id AND e.generation=builds.execution_generation AND e.finished_at IS NULL))
+ ORDER BY lease_until,id LIMIT $3 FOR NO KEY UPDATE SKIP LOCKED`
+
+const reapDeadlineCandidatesSQL = `SELECT id,deadline_at FROM builds WHERE entry_scope=$1 AND (NOT push OR $2) AND NOT publishing
+ AND execution_owner IS NULL AND state='queued' AND deadline_at<=$4
+ ORDER BY deadline_at,id LIMIT $3 FOR NO KEY UPDATE SKIP LOCKED`
+
 func (s *Store) ReapExecutions(ctx context.Context, scope string, limit int) (int, error) {
 	if scope == "" || limit < 1 || limit > 1024 {
 		return 0, errors.New("invalid execution recovery batch")
 	}
 	n := 0
 	err := s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id,execution_owner IS NOT NULL FROM builds WHERE entry_scope=$1 AND (NOT push OR $3) AND NOT publishing
- AND NOT (push AND execution_owner IS NOT NULL AND deadline_at>clock_timestamp() AND cancel_requested_at IS NULL
- AND EXISTS(SELECT 1 FROM execution_solves e WHERE e.build_id=builds.id AND e.generation=builds.execution_generation AND e.finished_at IS NULL))
-			AND ((execution_owner IS NOT NULL AND lease_until<=clock_timestamp())
-			  OR (execution_owner IS NULL AND state='queued' AND deadline_at<=clock_timestamp()))
-			ORDER BY least(lease_until,deadline_at),id LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED`, scope, limit, s.publish)
-		if err != nil {
-			return err
-		}
 		type expiredExecution struct {
 			id    string
 			owned bool
+			ord   time.Time
 		}
-		batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (expiredExecution, error) {
-			var e expiredExecution
-			err := r.Scan(&e.id, &e.owned)
-			return e, err
-		})
+		collect := func(sql string, owned bool, args ...any) ([]expiredExecution, error) {
+			rows, err := tx.Query(ctx, sql, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			return pgx.CollectRows(rows, func(r pgx.CollectableRow) (expiredExecution, error) {
+				var e expiredExecution
+				e.owned = owned
+				return e, r.Scan(&e.id, &e.ord)
+			})
+		}
+		// Use the database clock for both scans so executor clock skew cannot change the recovery boundary.
+		var cutoff time.Time
+		if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&cutoff); err != nil {
+			return err
+		}
+		// Suspects pin worker capacity for uncertain outcomes. Once the owning
+		// build can no longer run (terminal state or passed deadline) the
+		// reservation must be freed even without a fingerprint confirmation
+		if _, err := tx.Exec(ctx, `DELETE FROM execution_suspects s USING builds b
+			WHERE b.id=s.build_id AND (b.state IN ('succeeded','failed','canceled') OR b.deadline_at<=$1)`, cutoff); err != nil {
+			return err
+		}
+		lease, err := collect(reapLeaseCandidatesSQL, true, scope, s.publish, limit, cutoff)
 		if err != nil {
 			return err
+		}
+		queued, err := collect(reapDeadlineCandidatesSQL, false, scope, s.publish, limit, cutoff)
+		if err != nil {
+			return err
+		}
+		batch := append(lease, queued...)
+		sort.Slice(batch, func(i, j int) bool {
+			if !batch[i].ord.Equal(batch[j].ord) {
+				return batch[i].ord.Before(batch[j].ord)
+			}
+			return batch[i].id < batch[j].id
+		})
+		if len(batch) > limit {
+			batch = batch[:limit]
 		}
 		for _, e := range batch {
 			if !e.owned {

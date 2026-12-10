@@ -41,6 +41,101 @@ func registerExecutors(t *testing.T, s *Store, slots int, ws ...ExecutorWorker) 
 		t.Fatal(err)
 	}
 }
+
+// Fence stale generations before updating the persisted publication target.
+func TestUpdateRoutedTargetFencesGeneration(t *testing.T) {
+	store := openTestStore(t, testDSN(t))
+	scope := t.Name()
+	id := executorBuild(t, store, scope, "", false, 2)
+	registerExecutors(t, store, 2, executorWorker("w1", "n1", 2, 2))
+	l := claimExecutor(t, store, scope, id, "owner1", "w1")
+	if err := store.UpdateRoutedTarget(t.Context(), l, "reg-a.test/akernel/img:t"); err != nil {
+		t.Fatalf("update routed target: %v", err)
+	}
+	var got string
+	if err := store.pool.QueryRow(t.Context(), "SELECT routed_target FROM builds WHERE id=$1", id).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "reg-a.test/akernel/img:t" {
+		t.Fatalf("routed_target=%q", got)
+	}
+	execSQL(t, store, "UPDATE builds SET execution_generation=execution_generation+1 WHERE id=$1", id)
+	if err := store.UpdateRoutedTarget(t.Context(), l, "reg-b.test/akernel/img:t"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale lease update: %v", err)
+	}
+}
+
+// Accept a replacement worker with a new UID at the same address.
+func TestRegisterExecutorPoolReplacesRecreatedWorker(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t, testDSN(t))
+	old := []ExecutorWorker{{UID: "old", Node: "n1", Addr: "tcp://10.0.0.1:1234", NodeLimit: 2, WorkerLimit: 1}}
+	registerExecutors(t, store, 2, old...)
+	id := executorBuild(t, store, "scope", "oci", false, 0)
+	if _, err := store.ClaimExecution(ctx, "scope", id, "o1", "pool", []string{"old"}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	recreated := []ExecutorWorker{{UID: "new", Node: "n1", Addr: "tcp://10.0.0.1:1234", NodeLimit: 2, WorkerLimit: 1}}
+	if err := store.RegisterExecutorPool(ctx, ExecutorPool{Name: "pool", Limit: 2, Workers: recreated}); err != nil {
+		t.Fatal(err)
+	}
+	var stale int
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM executor_pool_workers WHERE pool='pool' AND worker='old'").Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("stale member kept: n=%d err=%v", stale, err)
+	}
+	id2 := executorBuild(t, store, "scope", "oci", false, 0)
+	l, err := store.ClaimExecution(ctx, "scope", id2, "o2", "pool", []string{"new"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Worker.UID != "new" || l.Worker.Addr != "tcp://10.0.0.1:1234" {
+		t.Fatalf("recreated worker claim: %+v", l.Worker)
+	}
+}
+
+// Reclaim stale reservations without disturbing active reservations.
+func TestReapReleasesSuspectQuotaOnTerminalBuilds(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t, testDSN(t))
+	registerExecutors(t, store, 6,
+		executorWorker("w1", "n1", 1, 6), executorWorker("w2", "n1", 1, 6), executorWorker("w3", "n1", 1, 6))
+	seed := func(t *testing.T, owner, worker string) (string, *ExecutionLease) {
+		t.Helper()
+		id := executorBuild(t, store, "scope", "oci", false, 0)
+		l := claimExecutor(t, store, "scope", id, owner, worker)
+		if err := store.StartSolve(ctx, l, "oci"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.pool.Exec(ctx, `INSERT INTO execution_suspects(build_id,generation,stage,pool,node,worker,addr,solve_ref)
+			VALUES($1,$2,'oci','pool','n1',$3,$4,$5)`, id, l.Generation, worker, "tcp://"+worker+":1234", "solve-"+id); err != nil {
+			t.Fatal(err)
+		}
+		return id, l
+	}
+	healthy, _ := seed(t, "o1", "w1")
+	if _, err := store.ReapExecutions(ctx, "scope", 8); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", healthy).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("healthy suspect reaped: n=%d err=%v", n, err)
+	}
+	terminal, terminalLease := seed(t, "o2", "w2")
+	if err := store.FinishExecution(ctx, terminalLease, ExecutionSucceeded, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	expired, _ := seed(t, "o3", "w3")
+	execSQL(t, store, "UPDATE builds SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1", expired)
+	if _, err := store.ReapExecutions(ctx, "scope", 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", terminal).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("terminal suspect kept: n=%d err=%v", n, err)
+	}
+	if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", expired).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("deadline-expired suspect kept: n=%d err=%v", n, err)
+	}
+}
 func execSQL(t *testing.T, s *Store, sql string, args ...any) {
 	t.Helper()
 	if _, err := s.pool.Exec(t.Context(), sql, args...); err != nil {
@@ -72,9 +167,15 @@ func TestExecutorSharedQuotasAcrossProcesses(t *testing.T) {
 	ws := []ExecutorWorker{executorWorker("w1", "n1", 1, 2), executorWorker("w2", "n1", 2, 2), executorWorker("w3", "n2", 2, 2)}
 	registerExecutors(t, a, 3, ws...)
 	registerExecutors(t, b, 3, ws...)
-	if err := b.RegisterExecutorPool(ctx, ExecutorPool{Name: "pool", Limit: 4, Workers: ws}); err == nil {
-		t.Fatal("conflicting per-process pool capacity accepted")
+	// Restarting with changed inventory updates membership and capacity.
+	if err := b.RegisterExecutorPool(ctx, ExecutorPool{Name: "pool", Limit: 3, Workers: []ExecutorWorker{ws[0], executorWorker("w4", "n1", 1, 2)}}); err != nil {
+		t.Fatal(err)
 	}
+	var stale int
+	if err := b.pool.QueryRow(ctx, "SELECT count(*) FROM executor_pool_workers WHERE pool='pool' AND worker='w3'").Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("removed member kept: n=%d err=%v", stale, err)
+	}
+	registerExecutors(t, b, 3, ws...)
 	const scope = "claims"
 	blocked := executorBuild(t, a, scope, "oci", true, 0)
 	if _, err := a.PeekExecution(ctx, scope, true); !errors.Is(err, ErrNoExecution) {

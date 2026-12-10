@@ -1,0 +1,62 @@
+{{- if .Values.postgresql.enabled }}
+{{- $p := .Values.postgresql }}
+{{- $ns := include "buildkit-service.namespace" . }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $p.clusterName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "buildkit-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  instances: {{ $p.instances }}
+  imageName: {{ required "postgresql.imageName is required" $p.imageName | quote }}
+  minSyncReplicas: {{ $p.minSyncReplicas }}
+  maxSyncReplicas: {{ $p.maxSyncReplicas }}
+  primaryUpdateStrategy: unsupervised
+  bootstrap:
+    initdb:
+      database: {{ $p.database | quote }}
+      owner: {{ $p.owner | quote }}
+  postgresql:
+    parameters:
+      max_connections: {{ $p.maxConnections | quote }}
+      shared_buffers: {{ $p.sharedBuffers | quote }}
+      effective_cache_size: {{ $p.effectiveCacheSize | quote }}
+  storage:
+    size: {{ $p.storage.size | quote }}
+    {{- with $p.storage.storageClassName }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  resources:
+    {{- toYaml $p.resources | nindent 4 }}
+  affinity:
+    topologyKey: {{ $p.affinity.topologyKey | quote }}
+    {{- with $p.affinity.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $p.affinity.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    podAntiAffinityType: {{ $p.affinity.podAntiAffinityType | default "required" }}
+  {{- if $p.monitoring.enablePodMonitor }}
+  monitoring:
+    enablePodMonitor: true
+  {{- end }}
+  {{- if $p.backup.enabled }}
+  backup:
+    barmanObjectStore:
+      destinationPath: {{ required "postgresql.backup.destinationPath is required" $p.backup.destinationPath | quote }}
+      endpointURL: {{ required "postgresql.backup.endpointURL is required" $p.backup.endpointURL | quote }}
+      s3Credentials:
+        accessKeyId:
+          name: {{ required "postgresql.backup.secretName is required" $p.backup.secretName | quote }}
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: {{ required "postgresql.backup.secretName is required" $p.backup.secretName | quote }}
+          key: ACCESS_SECRET_KEY
+  {{- end }}
+{{- end }}

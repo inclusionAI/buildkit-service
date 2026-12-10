@@ -4,7 +4,7 @@
 {{- $id := required "Durable shard ID is required" $shard.id }}
 {{- $name := printf "%s-durable-shard-%s" $.Release.Name $id }}
 {{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $id)) }}{{ fail (printf "invalid durable shard resource name: %s" $name) }}{{ end }}
-{{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/shard" $id }}
+{{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/shard" $id "durable.buildkit/role" "filestore" }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -58,6 +58,18 @@ spec:
       {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
       imagePullSecrets: {{ . | nindent 8 }}
       {{- end }}
+      # Shards are heavy IO components: prefer spreading them across nodes.
+      # The selector matches only this instance's filestore Pods so Entry and
+      # Executor Pods do not skew the spread; ScheduleAnyway keeps this a soft
+      # preference.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              durable.buildkit/instance: {{ $.Release.Name | quote }}
+              durable.buildkit/role: filestore
       containers:
         - name: filestore
           image: {{ required "durableExecution.filestoreImage is required" $a.filestoreImage | quote }}

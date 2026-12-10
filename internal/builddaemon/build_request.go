@@ -20,6 +20,12 @@ import (
 )
 
 func (s *buildServer) handleCreateBuild(c echo.Context) error {
+	draining, err := s.draining()
+	if err != nil || draining {
+		c.Response().Header().Set("Retry-After", "10")
+		c.Response().Header().Set(echo.HeaderConnection, "close")
+		return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "daemon intake unavailable"})
+	}
 	_, admissionSpan := otel.Tracer(telemetry.Scope).Start(c.Request().Context(), "build.admission_wait")
 	s.admissionMu.Lock()
 	admissionSpan.End()
