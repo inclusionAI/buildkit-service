@@ -37,8 +37,7 @@ func TestDurableArchiveRejectsZIP64SwitchOnDirectorySize(t *testing.T) {
 	}
 }
 
-// A 0xffff directory size makes the standard reader demand a ZIP64 locator;
-// without one the archive is malformed and must be rejected, never parsed.
+// A ZIP32 fallback must not accept a directory range outside the archive.
 func TestDurableArchiveRejectsZIP64SwitchWithoutLocator(t *testing.T) {
 	b := make([]byte, 22)
 	copy(b, "PK\x05\x06")
@@ -103,5 +102,27 @@ func TestDurableArchiveAcceptsLegitZIP64Archive(t *testing.T) {
 	}
 	if !strings.Contains(image, "test:tag") && image != "" {
 		t.Fatalf("image=%q", image)
+	}
+}
+
+func TestZIP32DirectorySize65535(t *testing.T) {
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	h := &zip.FileHeader{Name: "Dockerfile", Comment: strings.Repeat("a", 65535-46-len("Dockerfile"))}
+	f, err := w.CreateHeader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Write([]byte("FROM scratch")); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint32(b.Bytes()[b.Len()-10:]); got != 65535 {
+		t.Fatal(got)
+	}
+	if err = checkDirectoryBounds(bytes.NewReader(b.Bytes()), int64(b.Len())); err != nil {
+		t.Fatal(err)
 	}
 }

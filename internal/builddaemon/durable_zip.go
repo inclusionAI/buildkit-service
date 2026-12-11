@@ -78,6 +78,9 @@ func checkDirectoryBounds(r io.ReaderAt, size int64) error {
 			return err
 		}
 		if string(locator[:4]) != "PK\x06\x07" {
+			if length == 0xffff && count <= maxDurableZipEntries && offset != 0xffffffff && offset+length <= uint64(pos) {
+				return nil // ZIP32 can have exactly 65535 directory bytes.
+			}
 			return badInput("missing ZIP64 locator")
 		}
 		zip64Pos := binary.LittleEndian.Uint64(locator[8:])

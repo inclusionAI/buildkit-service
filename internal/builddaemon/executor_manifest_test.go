@@ -271,3 +271,17 @@ func TestRegistryBlobFollowsRedirectToWhitelistedOSSHost(t *testing.T) {
 		t.Fatalf("missing OSS whitelist err=%v", err)
 	}
 }
+
+func TestDockerHubAttemptTag404(t *testing.T) {
+	c := newTestRegistryImageChecker(t, "docker.io", time.Second, "")
+	c.hostRules = parseRegistryHostRules("docker.io=registry-1.docker.io")
+	c.transport = publicationTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "registry-1.docker.io" || r.URL.Path != "/v2/test/image/manifests/attempt" {
+			t.Errorf("unexpected probe %s", r.URL)
+		}
+		return &http.Response{StatusCode: 404, Status: "404 Not Found", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+	if _, err := c.checkAttemptTag(t.Context(), "docker.io/test/image:attempt"); !errors.Is(err, errdefs.ErrNotFound) {
+		t.Fatal(err)
+	}
+}

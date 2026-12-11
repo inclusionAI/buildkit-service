@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"sync"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/remotes"
+	"github.com/containerd/containerd/v2/core/remotes/docker"
 	errdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
@@ -17,8 +20,56 @@ import (
 
 var errPublicationConflict = errors.New("manifest digest differs")
 
+type publicationTransport func(*http.Request) (*http.Response, error)
+
+func (send publicationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return send(req)
+}
+
+var errPublicationNotOwned = errors.New("publication lease not granted")
+
 func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, authorize func() (bool, error)) error {
-	_, err := r.resolveImage(ctx, src.String(), func(ctx context.Context, resolver remotes.Resolver, desc ocispec.Descriptor) error {
+	checker := *r
+	if authorize != nil {
+		base := checker.transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		host, err := docker.DefaultHost(reference.Domain(dst))
+		if err != nil {
+			return err
+		}
+		tag, ok := dst.(reference.Tagged)
+		if !ok {
+			return errors.New("publication requires a target tag")
+		}
+		path := "/v2/" + reference.Path(dst) + "/manifests/" + tag.Tag()
+		arm := sync.OnceValue(func() error {
+			granted, err := authorize()
+			if err == nil && !granted {
+				return errPublicationNotOwned
+			}
+			return err
+		})
+		checker.transport = publicationTransport(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPut {
+				if req.URL.Host != host || req.URL.Path != path {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+					return nil, errors.New("unexpected manifest PUT destination")
+				}
+				if err := arm(); err != nil {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+					return nil, err
+				}
+			}
+			return base.RoundTrip(req)
+		})
+	}
+	_, err := checker.resolveImage(ctx, src.String(), func(ctx context.Context, resolver remotes.Resolver, desc ocispec.Descriptor) error {
 		const maxManifest = 4 << 20
 		if desc.Digest != expected || desc.Size <= 0 || desc.Size > maxManifest || !(images.IsManifestType(desc.MediaType) || images.IsIndexType(desc.MediaType)) {
 			return errPublicationConflict
@@ -42,12 +93,6 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 		pusher, err := resolver.Pusher(ctx, dst.String())
 		if err != nil {
 			return err
-		}
-		if authorize != nil {
-			granted, err := authorize()
-			if err != nil || !granted {
-				return err
-			}
 		}
 		writer, err := pusher.Push(ctx, desc)
 		if err == nil {

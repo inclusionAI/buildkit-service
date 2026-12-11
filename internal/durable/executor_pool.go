@@ -75,22 +75,33 @@ func (s *Store) RegisterExecutorPool(ctx context.Context, p ExecutorPool) error 
 		if err := lockExecutionCapacity(ctx, tx); err != nil {
 			return err
 		}
+		uids := make([]string, 0, len(p.Workers))
+		for _, w := range p.Workers {
+			uids = append(uids, w.UID)
+		}
+		var retired bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM executor_retired_workers WHERE uid=ANY($1))`, uids).Scan(&retired); err != nil {
+			return err
+		}
+		if retired {
+			return errors.New("executor inventory contains a retired worker")
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO executor_pools(name,capacity) VALUES($1,$2)
 			ON CONFLICT (name) DO UPDATE SET capacity=EXCLUDED.capacity`, p.Name, p.Limit); err != nil {
 			return err
 		}
-		uids := make([]string, 0, len(p.Workers))
+
 		for _, w := range p.Workers {
 			if _, err := tx.Exec(ctx, `INSERT INTO executor_nodes(name,capacity) VALUES($1,$2)
 				ON CONFLICT (name) DO UPDATE SET capacity=EXCLUDED.capacity`, w.Node, w.NodeLimit); err != nil {
 				return err
 			}
 			// A recreated pod can come back with a new UID on the same address.
-			// Free the unique address from a stale row unless another pool
-			// still claims that worker.
+			// Confirmed retirement releases the address across all pools. Otherwise
+			// a worker still shared by another pool keeps its address.
 			if _, err := tx.Exec(ctx, `UPDATE executor_workers SET addr='reaped:'||uid
-				WHERE addr=$1 AND uid<>$2 AND NOT EXISTS (
-					SELECT 1 FROM executor_pool_workers m WHERE m.worker=executor_workers.uid AND m.pool<>$3)`,
+				WHERE addr=$1 AND uid<>$2 AND (EXISTS (SELECT 1 FROM executor_retired_workers r WHERE r.uid=executor_workers.uid) OR NOT EXISTS (
+					SELECT 1 FROM executor_pool_workers m WHERE m.worker=executor_workers.uid AND m.pool<>$3))`,
 				w.Addr, w.UID, p.Name); err != nil {
 				return err
 			}
@@ -103,7 +114,7 @@ func (s *Store) RegisterExecutorPool(ctx context.Context, p ExecutorPool) error 
 				ON CONFLICT (pool,worker) DO NOTHING`, p.Name, w.UID); err != nil {
 				return err
 			}
-			uids = append(uids, w.UID)
+
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM executor_pool_workers WHERE pool=$1 AND NOT (worker = ANY($2))`,
 			p.Name, uids); err != nil {

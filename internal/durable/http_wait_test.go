@@ -57,3 +57,32 @@ func TestHTTPWaitExpiryFencesOwnerAndPreservesExecutorResult(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalWaitSurvivesZeroRetentionGC(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t, testDSN(t))
+	files := mustFleet(t, mustShard(t, "wait", t.TempDir()))
+	_, c := reservePayload(t, s, files, newBuildID(t), []byte("x"))
+	c.SyncWaitToken = newBuildID(t)
+	c.SyncWaitTTL = time.Minute
+	b, err := s.CommitUpload(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.pool.Exec(ctx, "update builds set keep_for=interval '0',state='succeeded',finished_at=now() where id=$1", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := s.retireOne(ctx, b.EntryScope); err != nil || id != "" {
+		t.Fatalf("retired %q: %v", id, err)
+	}
+	if _, err = s.GetBuild(ctx, b.EntryScope, b.ID); err != ErrNotFound {
+		t.Fatal(err)
+	}
+	if _, err = s.GetHTTPWaitBuild(ctx, b.EntryScope, b.ID, "other"); err != ErrNotFound {
+		t.Fatal(err)
+	}
+	got, err := s.GetHTTPWaitBuild(ctx, b.EntryScope, b.ID, c.SyncWaitToken)
+	if err != nil || got.State != "succeeded" {
+		t.Fatalf("terminal read %v %v", got, err)
+	}
+}

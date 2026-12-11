@@ -67,10 +67,12 @@ func (s *directPublicationTestStore) AdvancePublication(_ context.Context, p dur
 func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 	const manifest = `{"schemaVersion":2}`
 	hash := digest.FromString(manifest).String()
-	for _, fault := range []string{"healthy", "write_missing", "receipt_lost", "source_unavailable"} {
+	for _, fault := range []string{"healthy", "write_missing", "receipt_lost", "source_unavailable", "target_preflight"} {
 		t.Run(fault, func(t *testing.T) {
 			var mu sync.Mutex
 			var puts []string
+			var heads int
+			headDown := fault == "target_preflight"
 			sourceDown := fault == "source_unavailable"
 			available := map[string]bool{"durable-oci": true, "durable-nydus": true, hash: true}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +107,14 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 					w.Header().Set("Docker-Content-Digest", hash)
 					w.WriteHeader(http.StatusCreated)
 				default:
-					if fault == "source_unavailable" && tag == "out-oci" && !available[tag] {
+					if headDown && tag == "out-oci" && r.Method == http.MethodHead {
+						heads++
+						if heads >= 2 {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					}
+					if (fault == "source_unavailable" || fault == "target_preflight") && tag == "out-oci" && !available[tag] {
 						w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
 						w.Header().Set("Docker-Content-Digest", digest.FromString("previous").String())
 						w.Header().Set("Content-Length", "8")
@@ -137,12 +146,13 @@ func TestDirectExecutorPublishesBothAndRecoversUnconfirmedWrite(t *testing.T) {
 			x := &buildExecutor{cfg: Config{Executor: executorConfig{repository: "first.example/test/image," + repo, tagPrefix: "out-"}}, store: store, publication: newTestRegistryImageChecker(t, host, time.Second, ""), publicationSlots: make(chan struct{}, 1)}
 			l := &durable.ExecutionLease{Build: &durable.BuildRecord{ID: "build", ImageType: imageTypeBoth}}
 			err := x.publishExecution(t.Context(), l)
-			if fault == "source_unavailable" {
+			if fault == "source_unavailable" || fault == "target_preflight" {
 				if err == nil || len(puts) != 0 || store.pending[0].Phase != "selected" {
 					t.Fatalf("source error armed write: err=%v puts=%v state=%v", err, puts, store.pending)
 				}
 				mu.Lock()
 				sourceDown = false
+				headDown = false
 				mu.Unlock()
 				if err := x.publishExecution(t.Context(), l); err != nil {
 					t.Fatal(err)

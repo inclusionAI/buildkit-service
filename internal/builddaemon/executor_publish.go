@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/containerd/containerd/v2/core/images"
 	"net/http"
 	"os"
 	"slices"
@@ -12,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/remotes/docker"
 	errdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/inclusionAI/buildkit-service/internal/durable"
@@ -158,10 +159,15 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 		armed, armErr = x.store.AdvancePublication(writeCtx, p, false)
 		return armed, armErr
 	})
-	if err != nil || !armed {
+	if errors.Is(err, errPublicationNotOwned) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	p.Phase = "sending"
+	if armed {
+		p.Phase = "sending"
+	}
 	return x.store.AdvancePublication(ctx, p, true)
 }
 
@@ -190,7 +196,11 @@ func (r *registryImageChecker) checkAttemptTag(ctx context.Context, image string
 	if !ok {
 		return imageCheckResult{}, errors.New("attempt reference requires a tag")
 	}
-	probe := &attemptTagTransport{RoundTripper: r.transport, host: reference.Domain(n), path: "/v2/" + reference.Path(n) + "/manifests/" + tag.Tag()}
+	host, err := docker.DefaultHost(reference.Domain(n))
+	if err != nil {
+		return imageCheckResult{}, err
+	}
+	probe := &attemptTagTransport{RoundTripper: r.transport, host: host, path: "/v2/" + reference.Path(n) + "/manifests/" + tag.Tag()}
 	if probe.RoundTripper == nil {
 		probe.RoundTripper = http.DefaultTransport
 	}

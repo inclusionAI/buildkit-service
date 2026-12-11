@@ -495,16 +495,15 @@ func (s *buildServer) durableWait(c echo.Context, id, token string) error {
 				}
 				continue
 			}
-			lastGood = time.Now()
 			if ok {
+				lastGood = time.Now()
 				continue
 			}
-			// Completion clears the wait in the same transaction. Read that result
-			// before interpreting a missing lease as a failed waiting connection.
+			// Terminal builds no longer renew. Read the result using the existing lease.
 		case <-poll.C:
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		rec, err := store.GetBuild(readCtx, scope, id)
+		rec, err := store.GetHTTPWaitBuild(readCtx, scope, id, token)
 		cancel()
 		if err != nil {
 			if giveup := fatal(err); giveup != nil {
@@ -621,7 +620,7 @@ func (s *buildServer) durableLogs(c echo.Context) error {
 			return durableHTTPError(c, badInput("tail_bytes must be a positive integer"))
 		}
 	}
-	if limit > durableMaxLogTail {
+	if limit > min(s.cfg.MaxLogBytes, int64(durableMaxLogTail)) {
 		return durableHTTPError(c, badInput("tail_bytes exceeds configured limit"))
 	}
 	parts, total, err := d.admission.Store.HTTPLogTail(ctx, d.admission.EntryScope, id, limit)

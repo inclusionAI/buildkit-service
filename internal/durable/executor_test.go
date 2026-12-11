@@ -810,3 +810,48 @@ func TestClaimBatchRollsBackUnusedScopeBinding(t *testing.T) {
 		t.Fatalf("unexpected lease after rollback: %+v", l)
 	}
 }
+
+func TestSharedRetiredWorkerRolloutAndStaleReplay(t *testing.T) {
+	for _, first := range []string{"production", "canary"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := t.Context()
+			s := openTestStore(t, testDSN(t))
+			old := executorWorker("old", "node", 1, 2)
+			fresh := old
+			fresh.UID = "new"
+			reg := func(pool string, w ExecutorWorker) error {
+				return s.RegisterExecutorPool(ctx, ExecutorPool{Name: pool, Limit: 2, Workers: []ExecutorWorker{w}})
+			}
+			second := "production"
+			if first == "production" {
+				second = "canary"
+			}
+			for _, pool := range []string{first, second} {
+				if err := reg(pool, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.pool.Exec(ctx, "insert into executor_retired_workers(uid) values ($1)", old.UID); err != nil {
+				t.Fatal(err)
+			}
+			for _, pool := range []string{first, second} {
+				if err := reg(pool, fresh); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg(pool, old); err == nil {
+					t.Fatal("accepted retired inventory")
+				}
+			}
+			for _, pool := range []string{first, second} {
+				id := executorBuild(t, s, pool, "oci", false, 0)
+				l, err := s.ClaimExecution(ctx, pool, id, "owner", pool, []string{fresh.UID}, time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = s.FinishExecution(ctx, l, ExecutionFailed, "done", 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

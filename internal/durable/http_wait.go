@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Update expressions shared by v1 cancellation and expired synchronous waits.
@@ -22,6 +24,16 @@ func (s *Store) RenewHTTPWait(ctx context.Context, id, token string, ttl time.Du
 		WHERE id=$1 AND sync_wait_token=$2 AND sync_wait_expires_at>clock_timestamp()
 		AND state IN ('queued','running')`, id, token, ttl.Microseconds())
 	return tag.RowsAffected() == 1, err
+}
+
+// GetHTTPWaitBuild also exposes a terminal row to its still-leased waiter
+// when normal retention is zero. Other readers retain normal TTL semantics.
+func (s *Store) GetHTTPWaitBuild(ctx context.Context, scope, id, token string) (*BuildRecord, error) {
+	rec, err := scanBuild(s.pool.QueryRow(ctx, "SELECT "+buildColumns+" FROM builds WHERE id=$1 AND entry_scope=$2 AND ((expires_at IS NULL OR expires_at>now()) OR (sync_wait_token=$3 AND sync_wait_expires_at>now()))", id, scope, token))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return rec, err
 }
 
 // CloseHTTPWait releases only this connection's still-active build on disconnect.

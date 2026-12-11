@@ -25,6 +25,8 @@ To provision PostgreSQL through CloudNativePG, install the operator and CRDs, en
 
 Migration 016 builds the FIFO queue index inside the migration transaction. Measure index creation time on a representative database and schedule the upgrade for a window that can tolerate blocked writes to the builds table.
 
+Migration 017 lets a synchronous caller read the terminal result until its wait lease expires, including when result retention is zero. Ordinary status reads still follow the configured retention period.
+
 The entry stays ready for reads at `/healthz` while upload slots are full. Use `/v1/intake-ready` to check admission capacity. Set `durableExecution.entry.maxQueuedBuilds` and `maxQueuedBytes` to bound the shared queue. Both default to zero. Slow list clients release the database connection between pages while receiving the v1 JSON array.
 
 With routed modes, configure `durableExecution.modes` and `durableExecution.routingTargets`. The executor hashes the extracted source context and persists the target before starting a Solve. Replacement executors reuse the recorded target.

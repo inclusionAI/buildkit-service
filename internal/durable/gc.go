@@ -19,7 +19,7 @@ func (s *Store) retireOne(ctx context.Context, scope string) (string, error) {
 				ORDER BY deadline_at,id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id`, scope).Scan(&id); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		err := tx.QueryRow(ctx, `SELECT id FROM builds b WHERE entry_scope=$1 AND expires_at<=now() AND NOT publishing AND NOT EXISTS (SELECT 1 FROM publication_targets t WHERE t.build_id=b.id)
+		err := tx.QueryRow(ctx, `SELECT id FROM builds b WHERE entry_scope=$1 AND expires_at<=now() AND (sync_wait_expires_at IS NULL OR sync_wait_expires_at<=now()) AND NOT publishing AND NOT EXISTS (SELECT 1 FROM publication_targets t WHERE t.build_id=b.id)
 			AND NOT EXISTS (SELECT 1 FROM execution_suspects q WHERE q.build_id=b.id)
 			ORDER BY expires_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, scope).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {

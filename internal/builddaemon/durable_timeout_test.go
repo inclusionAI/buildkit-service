@@ -259,6 +259,12 @@ func TestDurableHTTPLogsCatchUpAfterTerminal(t *testing.T) {
 		t.Fatalf("build %v %v", rec, err)
 	}
 	logPath := "/v1/builds/" + id + "/logs"
+	f.server.cfg.MaxLogBytes = 32
+	resp, _, msg = compat.Do(f.client, http.MethodGet, logPath+"?tail_bytes=64", nil, nil)
+	if msg != "" || resp.StatusCode != 400 {
+		t.Fatalf("configured cap ignored: %v %s", resp, msg)
+	}
+	f.server.cfg.MaxLogBytes = defaultMaxLogBytes
 	check := func(path, wantStatus, wantBody string) {
 		t.Helper()
 		resp, body, msg := compat.Do(f.client, http.MethodGet, path, nil, nil)
