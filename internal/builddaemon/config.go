@@ -32,6 +32,18 @@ const (
 
 // Config contains the runtime configuration accepted by Run.
 type Config struct {
+	Executor               executorConfig
+	DurableSyncWaitTTL     time.Duration
+	DurableMaxQueuedBuilds int64
+	DurableMaxQueuedBytes  int64
+	DurableUploadTimeout   time.Duration
+	DurableMaxBuildTime    time.Duration
+	DurableEntry           bool
+	DurableScope           string
+	DurableUploads         int
+	DurableDBMaxConns      int
+	InputBudget            int64
+
 	Listen             string
 	BuildkitdAddrs     string
 	AuthToken          string

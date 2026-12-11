@@ -2,6 +2,7 @@ package builddaemon
 
 import (
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -139,5 +140,27 @@ func receiveStartedTask(t *testing.T, started <-chan string) string {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for scheduled task")
 		return ""
+	}
+}
+
+// Only processes that perform routing need registry targets.
+func TestRequireRoutingTargets(t *testing.T) {
+	modes, err := parseBuildModes(`{"production_mode":{"concurrency":1,"routingEnabled":true}}`, "production_mode", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requireRoutingTargets(true, modes, nil); err != nil {
+		t.Fatalf("durable entry must not require targets: %v", err)
+	}
+	err = requireRoutingTargets(false, modes, nil)
+	if err == nil || !strings.Contains(err.Error(), "at least one ACR routing target") {
+		t.Fatalf("v1 daemon err=%v", err)
+	}
+	router, err := parseRoutingTargets(`["reg-a.test/akernel","reg-b.test/akernel"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requireRoutingTargets(false, modes, router); err != nil {
+		t.Fatalf("configured router: %v", err)
 	}
 }

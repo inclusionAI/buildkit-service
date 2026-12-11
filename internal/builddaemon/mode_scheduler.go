@@ -125,6 +125,20 @@ func (m *buildModes) routingRequired() bool {
 	return false
 }
 
+// requireRoutingTargets gates startup on routing configuration. The v1 daemon
+// routes at submit time and therefore hard-fails without targets; the durable
+// entry never routes (executors pin the target after extracting the context,
+// routeBuild), so targets are optional there.
+func requireRoutingTargets(durableEntry bool, modes *buildModes, router *registryTargetRouter) error {
+	if durableEntry {
+		return nil
+	}
+	if modes.routingRequired() && router == nil {
+		return fmt.Errorf("at least one ACR routing target is required when a build mode enables routing")
+	}
+	return nil
+}
+
 var errModeSchedulerClosed = errors.New("build mode scheduler is closed")
 
 type buildModeScheduler struct {

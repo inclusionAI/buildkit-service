@@ -64,6 +64,7 @@ type buildTask struct {
 }
 
 type buildTaskView struct {
+	Push                 *bool      `json:"push,omitempty"`
 	TraceID              string     `json:"trace_id,omitempty"`
 	ID                   string     `json:"id"`
 	Status               string     `json:"status"`

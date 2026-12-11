@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,5 +303,66 @@ func newTestRegistryImageChecker(t *testing.T, host string, timeout time.Duratio
 			normalizedHost: {normalizedHost: {}},
 		},
 		slots: make(chan struct{}, 4),
+	}
+}
+
+// hostMapTransport rewrites requested hosts to test servers so wildcard
+// whitelist behavior is verifiable without real network access.
+type hostMapTransport struct {
+	hosts map[string]string
+	base  http.RoundTripper
+}
+
+func (r *hostMapTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clone := req.Clone(ctx)
+	if actual, ok := r.hosts[req.URL.Host]; ok {
+		clone.URL.Host = actual
+	}
+	return r.base.RoundTrip(clone)
+}
+
+// Allow signed redirects to configured object storage hosts while rejecting unrelated hosts.
+func TestRegistryCheckTransportAllowsOSSWildcard(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	turl, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt := &registryCheckTransport{
+		base:         &hostMapTransport{hosts: map[string]string{"bucket.oss-cn-zhangjiakou-internal.aliyuncs.com": turl.Host}, base: target.Client().Transport},
+		allowedHosts: map[string]struct{}{"reg.test": {}, "*.oss-*.aliyuncs.com": {}},
+		registryHost: "reg.test",
+	}
+	if !tt.allowsHost("reg.test") || !tt.allowsHost("bucket.oss-cn-zhangjiakou-internal.aliyuncs.com") {
+		t.Fatal("exact and wildcard OSS hosts must be allowed")
+	}
+	if tt.allowsHost("evil.example.com") {
+		t.Fatal("unrelated hosts must stay refused")
+	}
+	req, err := http.NewRequest(http.MethodHead, "https://bucket.oss-cn-zhangjiakou-internal.aliyuncs.com/signed", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("OSS wildcard host refused: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	bad, err := http.NewRequest(http.MethodHead, "https://evil.example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.RoundTrip(bad); err == nil || !strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("expected untrusted host error, got %v", err)
 	}
 }

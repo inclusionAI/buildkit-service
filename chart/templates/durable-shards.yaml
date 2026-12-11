@@ -1,0 +1,98 @@
+{{- if .Values.durableExecution.enabled }}
+{{- $a := .Values.durableExecution }}
+{{- range $shard := $a.filestore.shards }}
+{{- $id := required "Durable shard ID is required" $shard.id }}
+{{- $name := printf "%s-durable-shard-%s" $.Release.Name $id }}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $id)) }}{{ fail (printf "invalid durable shard resource name: %s" $name) }}{{ end }}
+{{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/shard" $id "durable.buildkit/role" "filestore" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- $class := $a.filestore.storageClassName }}
+  {{- if hasKey $shard "storageClassName" }}{{ $class = $shard.storageClassName }}{{ end }}
+  {{- if ne $class nil }}
+  storageClassName: {{ $class | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ default $a.filestore.size $shard.size | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+spec:
+  clusterIP: None
+  selector: {{ $selector | toJson }}
+  ports:
+    - {name: http, port: 9011, targetPort: 9011}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels: {{ $selector | toJson }}
+  template:
+    metadata:
+      labels: {{ $selector | toJson }}
+    spec:
+      {{- with $a.nodeSelector }}
+      nodeSelector: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
+      imagePullSecrets: {{ . | nindent 8 }}
+      {{- end }}
+      # Shards are heavy IO components: prefer spreading them across nodes.
+      # The selector matches only this instance's filestore Pods so Entry and
+      # Executor Pods do not skew the spread; ScheduleAnyway keeps this a soft
+      # preference.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              durable.buildkit/instance: {{ $.Release.Name | quote }}
+              durable.buildkit/role: filestore
+      containers:
+        - name: filestore
+          image: {{ required "durableExecution.filestoreImage is required" $a.filestoreImage | quote }}
+          command: [buildctl-filestore]
+          args:
+            - "-id={{ $id }}"
+            - "-listen=:9011"
+            - "-dir=/data/files"
+            - "-max-concurrent={{ $a.filestore.maxConcurrent }}"
+            - "-inflight-bytes=8589934592"
+            - "-max-object-bytes=2147483648"
+            - "-min-free-bytes=2147483648"
+          env:
+            - name: BUILDKIT_FILESTORE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $a.secretName | quote }}, key: shard-token}
+          ports: [{name: http, containerPort: 9011}]
+          readinessProbe:
+            tcpSocket: {port: http}
+          resources: {{ $a.filestore.resources | toYaml | nindent 12 }}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: {{ $name }}}
+{{- end }}
+{{- end }}

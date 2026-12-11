@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/remotes"
 	containerddocker "github.com/containerd/containerd/v2/core/remotes/docker"
 	containerderrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	dockerconfig "github.com/docker/cli/cli/config"
 	"github.com/labstack/echo/v4"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 type imageChecker interface {
@@ -122,6 +125,12 @@ func normalizeRegistryImageReference(image string) (string, string, error) {
 }
 
 func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCheckResult, error) {
+	return r.resolveImage(ctx, image, nil)
+}
+func (r *registryImageChecker) resolveImage(ctx context.Context, image string, visit func(context.Context, remotes.Resolver, ocispec.Descriptor) error) (imageCheckResult, error) {
+	return r.inspectImage(ctx, image, "", visit)
+}
+func (r *registryImageChecker) inspectImage(ctx context.Context, image, format string, visit func(context.Context, remotes.Resolver, ocispec.Descriptor) error) (imageCheckResult, error) {
 	normalized, registry, err := normalizeRegistryImageReference(image)
 	if err != nil {
 		return imageCheckResult{}, err
@@ -185,14 +194,26 @@ func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCh
 			return http.ErrUseLastResponse
 		},
 	}
+	authorizer := containerddocker.NewDockerAuthorizer(containerddocker.WithAuthClient(client), containerddocker.WithAuthCreds(credentials))
 	resolver := containerddocker.NewResolver(containerddocker.ResolverOptions{
-		Client:      client,
-		Credentials: credentials,
-		PlainHTTP:   registryUsesPlainHTTP(registry),
+		Client:     client,
+		Authorizer: authorizer,
+		PlainHTTP:  registryUsesPlainHTTP(registry),
 	})
 	_, descriptor, err := resolver.Resolve(checkCtx, normalized)
 	if err != nil {
 		return imageCheckResult{}, err
+	}
+	if format != "" {
+		if err = verifyStageManifest(checkCtx, resolver, normalized, descriptor, format, client, authorizer); err != nil {
+			return imageCheckResult{}, err
+		}
+	}
+
+	if visit != nil {
+		if err := visit(checkCtx, resolver, descriptor); err != nil {
+			return imageCheckResult{}, err
+		}
 	}
 	return imageCheckResult{
 		Digest:    descriptor.Digest.String(),
@@ -230,7 +251,8 @@ type registryCheckTransport struct {
 
 func (t *registryCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	requestHost := normalizeRegistryHost(req.URL.Host)
-	if _, ok := t.allowedHosts[requestHost]; !ok {
+	_, exact := t.allowedHosts[requestHost]
+	if !exact && (req.Method != http.MethodHead || req.URL.User != nil || req.Header.Get("Authorization") != "" || !t.allowsHost(requestHost)) {
 		return nil, fmt.Errorf("registry check refuses request to untrusted host %q", requestHost)
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
@@ -275,4 +297,21 @@ func registryUsesPlainHTTP(registry string) bool {
 		host = parsedHost
 	}
 	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// allowsHost accepts exact rule hosts plus wildcard entries such as
+// "*.oss-*.aliyuncs.com": Alibaba Cloud ACR answers blob HEADs with signed
+// redirects to region-specific OSS endpoints, which cannot be enumerated as
+// exact hosts. A wildcard match stays read-only (HEAD-only dependency checks)
+// and covers only the object-storage suffix the signed URLs live under.
+func (t *registryCheckTransport) allowsHost(host string) bool {
+	if _, ok := t.allowedHosts[host]; ok {
+		return true
+	}
+	for pattern := range t.allowedHosts {
+		if ok, err := path.Match(pattern, host); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }

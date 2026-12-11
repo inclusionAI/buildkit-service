@@ -19,11 +19,17 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := applyNoFileLimit(cfg.RLimitNoFile); err != nil {
 		return err
 	}
+	if cfg.Executor.enabled {
+		return runDurableExecutor(ctx, cfg)
+	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return fmt.Errorf("create work dir: %w", err)
 	}
 	startPprofServer(cfg.PprofListen)
 
+	if cfg.DurableEntry {
+		return serveDurableEntry(ctx, cfg)
+	}
 	addrs, err := parseBuildkitAddrs(cfg.BuildkitdAddrs)
 	if err != nil {
 		return err
@@ -37,8 +43,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if modes.routingRequired() && router == nil {
-		return fmt.Errorf("at least one routing target is required when a build mode enables routing")
+	if err := requireRoutingTargets(cfg.DurableEntry, modes, router); err != nil {
+		return err
 	}
 	runner, err := newRealBuildRunner(cfg.TLS)
 	if err != nil {
@@ -114,4 +120,22 @@ func startPprofServer(addr string) {
 			fmt.Fprintf(os.Stderr, "buildctl-daemon pprof server failed: %v\n", err)
 		}
 	}()
+}
+
+func serveDurableEntry(ctx context.Context, cfg Config) error {
+	modes, err := parseBuildModes(cfg.ModesJSON, cfg.DefaultMode, cfg.MaxConcurrency)
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancel(ctx)
+	entry, err := openDurableEntry(ctx, cfg)
+	if err != nil {
+		stop()
+		return err
+	}
+	defer entry.admission.Store.Close()
+	defer stop()
+	server := &buildServer{cfg: cfg, store: newTaskStore(), modes: modes, durable: entry, images: &registryImageChecker{timeout: cfg.RegistryTimeout, hostRules: parseRegistryHostRules(cfg.RegistryRules), slots: make(chan struct{}, cfg.RegistryChecks)}}
+	httpSrv := &http.Server{Addr: cfg.Listen, Handler: server.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
+	return serveHTTP(ctx, httpSrv, httpSrv.ListenAndServe)
 }

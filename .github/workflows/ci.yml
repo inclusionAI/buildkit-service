@@ -46,6 +46,26 @@ jobs:
 
   go:
     runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:3
+        env:
+          REGISTRY_STORAGE_DELETE_ENABLED: "true"
+        ports:
+          - 127.0.0.1:5000:5000
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DURABLE_TEST_DATABASE: postgres://postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7
       - name: Isolate Go module cache from runner preinstalled modules
@@ -66,6 +86,10 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Verify registry tag retention
+        env:
+          REGISTRY_TEST_URL: http://127.0.0.1:5000
+        run: bash scripts/test-registry-attempt-retention.sh
 
   helm:
     runs-on: ubuntu-latest

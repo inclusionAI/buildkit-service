@@ -154,7 +154,7 @@ Use `make dev-setup` and `make dev-up` for a persistent environment built from t
 
 ## Building from source
 
-Requires Go 1.23 or newer. The batch CLI requires Linux, a C compiler and LMDB development files (`liblmdb-dev` on Debian/Ubuntu); its result store is unavailable without CGO. Cross-compiling it requires a matching Linux C toolchain and LMDB library. On macOS, build and run the container image or use the local E2E suite. Docker with Buildx is required to build the container images.
+Requires Go 1.25 or newer. The batch CLI requires Linux, a C compiler and LMDB development files (`liblmdb-dev` on Debian/Ubuntu); its result store is unavailable without CGO. Cross-compiling it requires a matching Linux C toolchain and LMDB library. On macOS, build and run the container image or use the local E2E suite. Docker with Buildx is required to build the container images.
 
 ```bash
 make all      # builds buildctl-batch, buildctl-daemon, and buildkit-observer
@@ -183,3 +183,5 @@ The suite builds current sources and deploys them into an isolated kind cluster 
 ## License
 
 [Apache License 2.0](LICENSE)
+
+Distributed deployment uses a PostgreSQL-backed queue, independent entry and executor replicas, and PVC-backed input shards. See [distributed deployment](docs/distributed-daemon.md).
