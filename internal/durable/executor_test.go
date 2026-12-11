@@ -779,3 +779,34 @@ func TestAddressChangeWhileLeaseIsActive(t *testing.T) {
 		t.Fatalf("replacement: %+v", got.Worker)
 	}
 }
+
+func TestClaimBatchRollsBackUnusedScopeBinding(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t, testDSN(t))
+	registerExecutors(t, store, 2, executorWorker("w1", "node", 2, 2), executorWorker("w2", "node", 2, 2))
+	scope := t.Name()
+	id := executorBuild(t, store, scope, "oci", false, 0)
+	for _, probe := range []struct {
+		id      string
+		workers []string
+	}{
+		{"missing", []string{"w1"}},
+		{id, []string{"missing"}},
+	} {
+		if _, err := store.ClaimExecution(ctx, scope, probe.id, "owner", "pool", probe.workers, time.Minute); !errors.Is(err, ErrNoExecution) {
+			t.Fatalf("failed claim returned %v", err)
+		}
+		var bindings, attempts, generation int
+		if err := store.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM executor_scope_pools WHERE scope=$1),
+			(SELECT count(*) FROM execution_attempts WHERE build_id=$2), execution_generation FROM builds WHERE id=$2`, scope, id).Scan(&bindings, &attempts, &generation); err != nil {
+			t.Fatal(err)
+		}
+		if bindings != 0 || attempts != 0 || generation != 0 {
+			t.Fatalf("failed claim left bindings=%d attempts=%d generation=%d", bindings, attempts, generation)
+		}
+	}
+	l := claimExecutor(t, store, scope, id, "owner", "w2", "w1", "w2")
+	if l.Worker.UID != "w2" || l.Generation != 1 {
+		t.Fatalf("unexpected lease after rollback: %+v", l)
+	}
+}

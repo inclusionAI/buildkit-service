@@ -23,6 +23,8 @@ To exercise database integration tests, set `DURABLE_TEST_DATABASE` to a disposa
 
 To provision PostgreSQL through CloudNativePG, install the operator and CRDs, enable `postgresql.enabled`, set `postgresql.imageName`, and point the entry and executors at the cluster's read-write Service using the existing database Secret. Set synchronous replication on the database. Admission waits for the commit acknowledgement. A connection to a demoted primary returning SQLSTATE 25006 is reset and retried once. If the outcome of a commit is uncertain, the entry checks the original build ID before acknowledging it.
 
+Migration 016 builds the FIFO queue index inside the migration transaction. Measure index creation time on a representative database and schedule the upgrade for a window that can tolerate blocked writes to the builds table.
+
 The entry stays ready for reads at `/healthz` while upload slots are full. Use `/v1/intake-ready` to check admission capacity. Set `durableExecution.entry.maxQueuedBuilds` and `maxQueuedBytes` to bound the shared queue. Both default to zero. Slow list clients release the database connection between pages while receiving the v1 JSON array.
 
 With routed modes, configure `durableExecution.modes` and `durableExecution.routingTargets`. The executor hashes the extracted source context and persists the target before starting a Solve. Replacement executors reuse the recorded target.

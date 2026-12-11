@@ -150,25 +150,75 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 		if err := lockExecutionCapacity(ctx, tx); err != nil {
 			return err
 		}
-		rec, err := scanBuild(tx.QueryRow(ctx, selectBuild+" AND "+s.runnable()+" AND id=$2 FOR NO KEY UPDATE SKIP LOCKED", scope, buildID))
+		if err := s.selectExecution(ctx, tx, scope, buildID, orderedWorkerUIDs, l); err != nil {
+			return err
+		}
+		w := &l.Worker
+		err := tx.QueryRow(ctx, `WITH claimed AS (
+			UPDATE builds SET execution_generation=execution_generation+1,execution_owner=$2,
+				lease_until=least(deadline_at,clock_timestamp()+$3::bigint*interval '1 microsecond')
+			WHERE id=$1 AND deadline_at>clock_timestamp()
+			RETURNING id,execution_generation,lease_until,completed_oci
+		), attempt AS (
+			INSERT INTO execution_attempts(build_id,generation,owner,pool,node,worker,log_state,worker_addr,worker_node_ip)
+			SELECT id,execution_generation,$2,$4,$5,$6,'open',$7,$8 FROM claimed RETURNING build_id
+		)
+		SELECT execution_generation,lease_until,completed_oci FROM claimed JOIN attempt ON attempt.build_id=claimed.id`,
+			buildID, owner, ttl.Microseconds(), pool, w.Node, w.UID, w.Addr, w.NodeIP).Scan(&l.Generation, &l.ExpiresAt, &l.CompletedOCI)
 		if err != nil {
 			return err
 		}
-		l.Build = rec
-		if _, err := tx.Exec(ctx, "INSERT INTO executor_scope_pools VALUES($1,$2) ON CONFLICT DO NOTHING", scope, pool); err != nil {
-			return err
+		if l.Build.Push && l.CompletedOCI {
+			if err := tx.QueryRow(ctx, "SELECT source,digest FROM execution_outputs WHERE build_id=$1 AND stage='oci'", buildID).Scan(&l.OCISource, &l.OCIDigest); err != nil {
+				return err
+			}
 		}
-		var bound string
-		if err := tx.QueryRow(ctx, "SELECT pool FROM executor_scope_pools WHERE scope=$1", scope).Scan(&bound); err != nil {
-			return err
-		}
-		if bound != pool {
-			return fmt.Errorf("scope %s is bound to a different executor pool", scope)
-		}
-		w := &l.Worker
-		// Count all live reservations, including those made through overlapping pools.
-		// Prefer spare capacity on the physical node before choosing a worker on it.
-		err = tx.QueryRow(ctx, `WITH live AS MATERIALIZED (
+		return nil
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoExecution
+	}
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// Keep the advisory lock in a prior statement. At READ COMMITTED, the batch
+// must see reservations committed by the previous lock holder.
+func (s *Store) selectExecution(ctx context.Context, tx pgx.Tx, scope, buildID string, order []string, l *ExecutionLease) error {
+	var batch pgx.Batch
+	batch.Queue(selectBuild+" AND "+s.runnable()+" AND id=$2 FOR NO KEY UPDATE SKIP LOCKED", scope, buildID)
+	batch.Queue("INSERT INTO executor_scope_pools VALUES($1,$2) ON CONFLICT DO NOTHING", scope, l.Pool)
+	batch.Queue("SELECT pool FROM executor_scope_pools WHERE scope=$1", scope)
+	batch.Queue(selectExecutionWorker, l.Pool, order, buildID)
+	rows := tx.SendBatch(ctx, &batch)
+	defer rows.Close()
+	rec, err := scanBuild(rows.QueryRow())
+	if err != nil {
+		return err
+	}
+	l.Build = rec
+	if _, err := rows.Exec(); err != nil {
+		return err
+	}
+	var bound string
+	if err := rows.QueryRow().Scan(&bound); err != nil {
+		return err
+	}
+	if bound != l.Pool {
+		return fmt.Errorf("scope %s is bound to a different executor pool", scope)
+	}
+	w := &l.Worker
+	if err := rows.QueryRow().Scan(&w.UID, &w.Node, &w.NodeIP, &w.Addr, &w.NodeLimit, &w.WorkerLimit); err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
+// Include live reservations across overlapping pools. Prefer spare node
+// capacity, then worker capacity, using affinity order as the final tie-break.
+const selectExecutionWorker = `WITH live AS MATERIALIZED (
 				SELECT a.pool,a.node,a.worker,COALESCE(a.worker_addr,w.addr) AS addr,false AS suspect FROM execution_attempts a JOIN executor_workers w ON w.uid=a.worker WHERE a.finished_at IS NULL
 				UNION ALL SELECT pool,node,worker,addr,true FROM execution_suspects
 			), node_load AS (
@@ -177,10 +227,11 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 				SELECT worker,count(*) AS used,bool_or(suspect) AS suspect FROM live GROUP BY worker
 			)
 			SELECT w.uid,w.node,w.node_ip,w.addr,n.capacity,w.capacity
-			FROM executor_pool_workers m JOIN executor_pools p ON p.name=m.pool
+			FROM unnest($2::text[]) WITH ORDINALITY AS candidate(uid, rank)
+				JOIN executor_pool_workers m ON m.worker=candidate.uid JOIN executor_pools p ON p.name=m.pool
 			JOIN executor_workers w ON w.uid=m.worker JOIN executor_nodes n ON n.name=w.node
 			LEFT JOIN node_load nl ON nl.node=n.name LEFT JOIN worker_load wl ON wl.worker=w.uid
-			WHERE m.pool=$1 AND w.uid=ANY($2::text[])
+			WHERE m.pool=$1
 			AND NOT EXISTS (SELECT 1 FROM executor_retired_workers r WHERE r.uid=w.uid)
 			AND NOT EXISTS (SELECT 1 FROM live l WHERE l.worker=w.uid AND (l.addr<>w.addr OR l.node<>w.node))
 			AND (SELECT count(*) FROM live l WHERE l.addr=w.addr)<w.capacity
@@ -191,31 +242,4 @@ func (s *Store) ClaimExecution(ctx context.Context, scope, buildID, owner, pool 
 					AND a.outcome IN ('retry','uncertain','input_wait') ORDER BY a.generation DESC LIMIT 1),
 				coalesce(nl.used,0)::double precision/n.capacity,
 				coalesce(wl.used,0)::double precision/w.capacity,
-				array_position($2::text[],w.uid) LIMIT 1`, pool, orderedWorkerUIDs, buildID).Scan(&w.UID, &w.Node, &w.NodeIP, &w.Addr, &w.NodeLimit, &w.WorkerLimit)
-		if err != nil {
-			return err
-		}
-		err = tx.QueryRow(ctx, `UPDATE builds SET execution_generation=execution_generation+1,execution_owner=$2,
-			lease_until=least(deadline_at,clock_timestamp()+$3::bigint*interval '1 microsecond')
-			WHERE id=$1 AND deadline_at>clock_timestamp() RETURNING execution_generation,lease_until,completed_oci`,
-			buildID, owner, ttl.Microseconds()).Scan(&l.Generation, &l.ExpiresAt, &l.CompletedOCI)
-		if err != nil {
-			return err
-		}
-		if rec.Push && l.CompletedOCI {
-			if err := tx.QueryRow(ctx, "SELECT source,digest FROM execution_outputs WHERE build_id=$1 AND stage='oci'", buildID).Scan(&l.OCISource, &l.OCIDigest); err != nil {
-				return err
-			}
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO execution_attempts(build_id,generation,owner,pool,node,worker,log_state,worker_addr,worker_node_ip) VALUES($1,$2,$3,$4,$5,$6,'open',$7,$8)`,
-			buildID, l.Generation, owner, pool, w.Node, w.UID, w.Addr, w.NodeIP)
-		return err
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNoExecution
-	}
-	if err != nil {
-		return nil, err
-	}
-	return l, nil
-}
+				candidate.rank LIMIT 1`

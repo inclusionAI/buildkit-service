@@ -55,6 +55,9 @@ var migration014 string
 //go:embed migrations/015_attempt_address.sql
 var migration015 string
 
+//go:embed migrations/016_runnable_any.sql
+var migration016 string
+
 // Keep migrations in ascending version order.
 var migrationFiles = []struct {
 	version int
@@ -75,6 +78,7 @@ var migrationFiles = []struct {
 	{13, migration013},
 	{14, migration014},
 	{15, migration015},
+	{16, migration016},
 }
 
 // Migrate applies unapplied migrations on the connection in version order; repeat calls are safe.
