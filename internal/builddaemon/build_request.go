@@ -20,6 +20,11 @@ import (
 )
 
 func (s *buildServer) handleCreateBuild(c echo.Context) error {
+	return s.admitBuild(c, "")
+}
+
+// Only conversions provide a source image instead of uploading a build context.
+func (s *buildServer) admitBuild(c echo.Context, source string) error {
 	_, admissionSpan := otel.Tracer(telemetry.Scope).Start(c.Request().Context(), "build.admission_wait")
 	s.admissionMu.Lock()
 	admissionSpan.End()
@@ -29,6 +34,11 @@ func (s *buildServer) handleCreateBuild(c echo.Context) error {
 			s.admissionMu.Unlock()
 		}
 	}()
+	if source != "" {
+		if task := s.store.pendingConversion(source); task != nil {
+			return c.JSON(http.StatusAccepted, viewTask(task))
+		}
+	}
 	maxRetainedTasks := s.cfg.MaxRetainedTasks
 	if maxRetainedTasks <= 0 {
 		maxRetainedTasks = defaultMaxRetainedTasks
@@ -47,6 +57,9 @@ func (s *buildServer) handleCreateBuild(c echo.Context) error {
 	remainingWorkDirBytes := maxWorkDirBytes - workDirBytes
 	if remainingWorkDirBytes <= 0 {
 		return c.JSON(http.StatusInsufficientStorage, map[string]string{"error": "work directory byte budget exhausted"})
+	}
+	if source != "" {
+		return s.submitConversion(c, source)
 	}
 	maxRequestBytes := s.cfg.MaxRequestBytes
 	if maxRequestBytes <= 0 {
@@ -208,22 +221,14 @@ func (s *buildServer) handleCreateBuild(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
 
-	buildCtx, buildSpan := otel.Tracer(telemetry.Scope).Start(buildCtx, "build", trace.WithAttributes(attribute.String("build.id", id), attribute.String("build.mode", mode), attribute.String("build.image_type", imageType)))
-	_, queueSpan := otel.Tracer(telemetry.Scope).Start(buildCtx, "build.queue")
+	done := make(chan struct{})
 	task := &buildTask{
-		queueSpan:     queueSpan,
-		span:          buildSpan,
-		TraceID:       buildSpan.SpanContext().TraceID().String(),
-		queuedAt:      time.Now(),
 		ID:            id,
-		Status:        buildStatusQueued,
 		Image:         image,
 		Mode:          mode,
 		RoutedTarget:  routedTarget,
 		ImageType:     imageType,
 		Target:        strings.TrimSpace(c.FormValue("target")),
-		CreatedAt:     time.Now(),
-		LogPath:       filepath.Join(taskDir, "build.log"),
 		WorkDir:       taskDir,
 		contextDir:    contextDir,
 		scheduleKey:   scheduleKey,
@@ -234,21 +239,9 @@ func (s *buildServer) handleCreateBuild(c echo.Context) error {
 		buildArgs:     parseBuildArgs(c.Request()),
 		ctx:           buildCtx,
 		cancel:        cancel,
-		done:          make(chan struct{}),
+		done:          done,
 	}
-	if !buildSpan.SpanContext().IsValid() {
-		task.TraceID = ""
-	}
-	s.store.add(task)
-	telemetry.Event(buildCtx, "build_queued", "build_id", id, "mode", mode, "image_type", imageType)
-	done := task.done
-	if s.scheduler == nil {
-		go s.runBuildTask(task.ID)
-	} else if err := s.scheduler.enqueue(task.Mode, task.ID); err != nil {
-		task.cancel()
-		s.finishTask(task.ID, buildStatusCanceled, nil, context.Canceled)
-		close(task.done)
-		s.cleanupTask(task.ID)
+	if err := s.enqueueBuild(task); err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 	}
 	s.admissionMu.Unlock()
@@ -259,6 +252,30 @@ func (s *buildServer) handleCreateBuild(c echo.Context) error {
 
 	snapshot, _ := s.store.get(task.ID)
 	return c.JSON(http.StatusAccepted, viewTask(snapshot))
+}
+
+func (s *buildServer) enqueueBuild(task *buildTask) error {
+	task.ctx, task.span = otel.Tracer(telemetry.Scope).Start(task.ctx, "build", trace.WithAttributes(attribute.String("build.id", task.ID), attribute.String("build.mode", task.Mode), attribute.String("build.image_type", task.ImageType)))
+	_, task.queueSpan = otel.Tracer(telemetry.Scope).Start(task.ctx, "build.queue")
+	if sc := task.span.SpanContext(); sc.IsValid() {
+		task.TraceID = sc.TraceID().String()
+	}
+	task.Status = buildStatusQueued
+	task.CreatedAt = time.Now()
+	task.queuedAt = task.CreatedAt
+	task.LogPath = filepath.Join(task.WorkDir, "build.log")
+	s.store.add(task)
+	telemetry.Event(task.ctx, "build_queued", "build_id", task.ID, "mode", task.Mode, "image_type", task.ImageType)
+	if s.scheduler == nil {
+		go s.runBuildTask(task.ID)
+	} else if err := s.scheduler.enqueue(task.Mode, task.ID); err != nil {
+		task.cancel()
+		s.finishTask(task.ID, buildStatusCanceled, nil, context.Canceled)
+		close(task.done)
+		s.cleanupTask(task.ID)
+		return err
+	}
+	return nil
 }
 
 func parseBuildArgs(req *http.Request) map[string]string {

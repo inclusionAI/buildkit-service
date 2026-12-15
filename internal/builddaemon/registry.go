@@ -19,6 +19,8 @@ import (
 
 type imageChecker interface {
 	Check(ctx context.Context, image string) (imageCheckResult, error)
+	allowed(registry string) bool
+	conversionSource(ctx context.Context, image string) (string, error)
 }
 
 type imageCheckResult struct {
@@ -121,13 +123,16 @@ func normalizeRegistryImageReference(image string) (string, string, error) {
 	return named.String(), reference.Domain(named), nil
 }
 
+func (r *registryImageChecker) allowed(registry string) bool {
+	return r.hostRules[normalizeRegistryHost(registry)] != nil
+}
+
 func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCheckResult, error) {
 	normalized, registry, err := normalizeRegistryImageReference(image)
 	if err != nil {
 		return imageCheckResult{}, err
 	}
-	allowedNetworkHosts, ok := r.hostRules[normalizeRegistryHost(registry)]
-	if !ok {
+	if !r.allowed(registry) {
 		return imageCheckResult{}, &registryNotAllowedError{host: registry}
 	}
 	if r.slots != nil {
@@ -139,9 +144,27 @@ func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCh
 		}
 	}
 
+	options, err := r.resolverOptions(registry)
+	if err != nil {
+		return imageCheckResult{}, err
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, options.Client.Timeout)
+	defer cancel()
+	_, descriptor, err := containerddocker.NewResolver(options).Resolve(checkCtx, normalized)
+	if err != nil {
+		return imageCheckResult{}, err
+	}
+	return imageCheckResult{
+		Digest:    descriptor.Digest.String(),
+		MediaType: descriptor.MediaType,
+		Size:      descriptor.Size,
+	}, nil
+}
+
+func (r *registryImageChecker) resolverOptions(registry string) (containerddocker.ResolverOptions, error) {
 	dockerConfig, err := dockerconfig.Load(r.configDir)
 	if err != nil {
-		return imageCheckResult{}, fmt.Errorf("load docker config: %w", err)
+		return containerddocker.ResolverOptions{}, fmt.Errorf("load docker config: %w", err)
 	}
 	credentials := func(host string) (string, string, error) {
 		for _, candidate := range registryCredentialHosts(host) {
@@ -166,15 +189,13 @@ func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCh
 	if timeout <= 0 {
 		timeout = defaultRegistryTimeout
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	baseTransport := r.transport
 	if baseTransport == nil {
 		baseTransport = http.DefaultTransport
 	}
 	transport := &registryCheckTransport{
 		base:           baseTransport,
-		allowedHosts:   allowedNetworkHosts,
+		allowedHosts:   r.hostRules[normalizeRegistryHost(registry)],
 		registryHost:   normalizeRegistryHost(registry),
 		allowPlainHTTP: registryUsesPlainHTTP(registry),
 	}
@@ -185,19 +206,10 @@ func (r *registryImageChecker) Check(ctx context.Context, image string) (imageCh
 			return http.ErrUseLastResponse
 		},
 	}
-	resolver := containerddocker.NewResolver(containerddocker.ResolverOptions{
+	return containerddocker.ResolverOptions{
 		Client:      client,
 		Credentials: credentials,
 		PlainHTTP:   registryUsesPlainHTTP(registry),
-	})
-	_, descriptor, err := resolver.Resolve(checkCtx, normalized)
-	if err != nil {
-		return imageCheckResult{}, err
-	}
-	return imageCheckResult{
-		Digest:    descriptor.Digest.String(),
-		MediaType: descriptor.MediaType,
-		Size:      descriptor.Size,
 	}, nil
 }
 

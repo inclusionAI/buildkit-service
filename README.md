@@ -5,7 +5,7 @@ Distributed image build and package mirror services for agentic infrastructure. 
 ## Features
 
 - **Batch builds**: `buildctl-batch` CLI drives large Dockerfile build sets across a horizontally scalable pool of buildkitd workers, with retries, failure export, and consistent-hash worker scheduling.
-- **HTTP build API**: `buildctl-daemon` accepts a single Dockerfile context zip per request, supports OCI / Nydus / dual-format output, FIFO build queues (modes), and rendezvous-hash registry routing for sharding pushes across multiple registries.
+- **HTTP build API**: `buildctl-daemon` builds OCI, Nydus or both formats from an uploaded Dockerfile context ZIP. It can also [convert an existing OCI image to Nydus](docs/buildctl-daemon.md#converting-an-existing-image-to-nydus) from a JSON request. Builds support FIFO queues (modes) and rendezvous-hash registry routing.
 - **Package mirror**: in-cluster caches for pip, npm, apt/yum/dnf, apk, Git, Maven, and pull-through container registry mirrors — with graceful fallback to upstreams.
 - **Nydus support**: built on [Nydus](https://github.com/dragonflyoss/nydus), enabling lazy-pulling container images.
 - **Cloud neutral**: plain Kubernetes + Helm; works on any cloud or on-premises cluster. Any OCI registry (Docker Hub, ghcr.io, Harbor, ACR, ECR, GAR, ...) can be a build target or mirror upstream.

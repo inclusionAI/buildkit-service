@@ -59,6 +59,7 @@ HTTP API:
 | `GET` | `/healthz` | Health check | No |
 | `GET` | `/metrics` | Prometheus metrics | No |
 | `POST` | `/v1/builds` | Create a build task | Yes |
+| `POST` | `/v1/conversions` | Convert a tagged registry image to Nydus asynchronously | Yes |
 | `GET` | `/v1/builds` | List build tasks | Yes |
 | `GET` | `/v1/builds/<id>` | Get task status | Yes |
 | `GET` | `/v1/builds/<id>/logs` | Get task logs | Yes |
@@ -138,6 +139,25 @@ request omits `image`:
 | `both` | Build and push OCI from the uploaded context first, then build Nydus with `FROM <OCI digest-pinned ref>`; the task succeeds only when both succeed. |
 
 `compression=gzip` is accepted as an alias for `image_type=oci`.
+
+#### Converting an existing image to Nydus
+
+Use `POST /v1/conversions` with a fully qualified, explicitly tagged source image and `image_type` set to `nydus`. **Use immutable source tags.** Publish each new version under a new tag. For `registry.example.com/team/app:v1`, the daemon pushes to `registry.example.com/team/app:v1_nydus_v3` and leaves the source untouched.
+
+```bash
+curl -fsS "$BASE/v1/conversions" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"image":"registry.example.com/team/app:v1","image_type":"nydus"}'
+```
+
+The response is `202 Accepted` with the same task view as an asynchronous build. Use its `id` with `GET /v1/builds/<id>`, `GET /v1/builds/<id>/logs` or `DELETE /v1/builds/<id>`. Concurrent requests for the same source on one daemon share the active task ID. The task has a 30-minute deadline including queue time.
+
+The daemon checks the source manifest and config, pins its digest in `FROM`, and records it in the output label `io.akernel.nydus.source-digest`. It builds only after the registry reports `MANIFEST_UNKNOWN` for the destination. An existing tag counts as success and the task logs the skip. This check cannot exclude concurrent publishers on other daemons. Indexes, artifacts, Nydus sources, `ONBUILD` instructions, ambiguous 404s and registry errors fail the task without starting a build.
+
+Use an unrouted default mode and the same registry host rules as `HEAD /v1/images`. The daemon needs pull and push access to the source repository. Requests are limited to 4 KiB or the configured request size limit, whichever is smaller. Only the two JSON fields above are accepted.
+
+For registries that serve image configs via object storage, include the exact storage host in that registry's `--registry-check-host-rules` entry. Only config blob reads follow a single HTTP 307 to an allowed HTTPS host. The daemon sends a fresh request without registry credentials and verifies the config digest and size. Manifest and authentication requests still reject redirects.
 
 ### 7. Creating a task asynchronously
 

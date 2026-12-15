@@ -47,6 +47,7 @@ func (s *buildServer) routes() *echo.Echo {
 		v1.Use(bearerAuthMiddleware(s.cfg.AuthToken))
 	}
 	v1.POST("/builds", s.handleCreateBuild)
+	v1.POST("/conversions", s.handleCreateConversion)
 	v1.GET("/builds", s.handleListBuilds)
 	v1.GET("/builds/:id", s.handleGetBuild)
 	v1.GET("/builds/:id/logs", s.handleGetBuildLogs)

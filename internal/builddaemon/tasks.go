@@ -52,6 +52,7 @@ type buildTask struct {
 	ExporterResponse map[string]string `json:"exporter_response,omitempty"`
 
 	contextDir    string
+	conversion    bool
 	scheduleKey   string
 	routingDigest string
 	noCache       bool
@@ -83,18 +84,28 @@ type buildTaskView struct {
 }
 
 type taskStore struct {
-	mu    sync.RWMutex
-	tasks map[string]*buildTask
+	mu          sync.RWMutex
+	tasks       map[string]*buildTask
+	conversions map[string]*buildTask
 }
 
 func newTaskStore() *taskStore {
-	return &taskStore{tasks: make(map[string]*buildTask)}
+	return &taskStore{tasks: make(map[string]*buildTask), conversions: make(map[string]*buildTask)}
 }
 
 func (s *taskStore) add(task *buildTask) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tasks[task.ID] = task
+	if task.conversion {
+		s.conversions[task.Image] = task
+	}
+}
+
+func (s *taskStore) pendingConversion(image string) *buildTask {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneTask(s.conversions[image])
 }
 
 func (s *taskStore) len() int {
@@ -158,6 +169,9 @@ func (s *taskStore) update(id string, fn func(*buildTask)) (*buildTask, bool) {
 		return nil, false
 	}
 	fn(task)
+	if task.FinishedAt != nil && s.conversions[task.Image] == task {
+		delete(s.conversions, task.Image)
+	}
 	return cloneTask(task), true
 }
 
@@ -209,6 +223,9 @@ func (s *taskStore) deleteExpired(now time.Time, keepTTL time.Duration) []*build
 }
 
 func cloneTask(task *buildTask) *buildTask {
+	if task == nil {
+		return nil
+	}
 	clone := *task
 	clone.buildArgs = cloneStringMap(task.buildArgs)
 	clone.ExporterResponse = cloneStringMap(task.ExporterResponse)
@@ -274,6 +291,9 @@ func (s *buildServer) runBuildTask(id string) {
 	}
 	if snapshot.Status == buildStatusCanceled {
 		return
+	}
+	if snapshot.conversion {
+		defer snapshot.cancel()
 	}
 
 	logFile, err := os.OpenFile(snapshot.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -388,6 +408,18 @@ func (s *buildServer) runBuildStepAttempt(id string, snapshot *buildTask, step b
 			<-slot.sem
 			releaseGlobal()
 			return nil, context.Canceled
+		}
+		// A sibling may have appeared while queued or during worker failover.
+		if snapshot.conversion {
+			contextDir, err = s.prepareConversion(snapshot)
+			if err != nil || contextDir == "" {
+				<-slot.sem
+				releaseGlobal()
+				if err == nil {
+					fmt.Fprintln(logFile, "destination tag already exists, skipping conversion")
+				}
+				return nil, err
+			}
 		}
 		fmt.Fprintf(logFile, "build %s image %s on %s\n", step.Format, step.Image, slot.addr.addr)
 		attemptCtx, attemptSpan := otel.Tracer(telemetry.Scope).Start(snapshot.ctx, "buildkit.solve", trace.WithAttributes(attribute.String("build.worker", slot.addr.addr), attribute.String("build.format", step.Format)))

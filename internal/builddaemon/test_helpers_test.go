@@ -27,6 +27,7 @@ type fakeRunner struct {
 const fakeImageDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 type fakeImageChecker struct {
+	registryImageChecker
 	result imageCheckResult
 	err    error
 	image  string

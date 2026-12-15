@@ -133,6 +133,10 @@ func createNydusFromOCIContext(workDir, image string, exporter map[string]string
 	if digestValue == "" {
 		return "", "", fmt.Errorf("OCI build did not return %s", exporterImageDigestKey)
 	}
+	return writeNydusContext(workDir, image, digestValue, false)
+}
+
+func writeNydusContext(workDir, image, digestValue string, labelSource bool) (string, string, error) {
 	parsedDigest, err := digest.Parse(digestValue)
 	if err != nil {
 		return "", "", fmt.Errorf("parse OCI image digest %q: %w", digestValue, err)
@@ -151,8 +155,11 @@ func createNydusFromOCIContext(workDir, image string, exporter map[string]string
 	if err := os.MkdirAll(contextDir, 0o755); err != nil {
 		return "", "", fmt.Errorf("create nydus conversion context: %w", err)
 	}
-	dockerfile := []byte("FROM " + baseImage + "\n")
-	if err := os.WriteFile(filepath.Join(contextDir, "Dockerfile"), dockerfile, 0o644); err != nil {
+	dockerfile := "FROM " + baseImage + "\n"
+	if labelSource {
+		dockerfile += "LABEL io.akernel.nydus.source-digest=" + parsedDigest.String() + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(contextDir, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		return "", "", fmt.Errorf("write nydus conversion Dockerfile: %w", err)
 	}
 	return contextDir, baseImage, nil
