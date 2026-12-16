@@ -34,10 +34,16 @@ The chart creates only a ClusterIP Service by default. It does not terminate
 TLS. Use port-forwarding for local administration, or put an HTTPS
 ingress/reverse proxy in front of the Service for remote access.
 
+For a Kubernetes deployment, create a Secret with a `token` key and set
+`buildctlDaemon.auth.existingSecretName` to its name. The chart mounts that
+Secret and does not copy its value into Helm release history. If
+`existingSecretName` is empty, the chart instead creates a Secret from
+`buildctlDaemon.auth.token` for compatibility with existing deployments.
+
 The examples below use:
 
 ```bash
-TOKEN='<TOKEN>'   # the token configured via buildctlDaemon.auth.token
+TOKEN='<TOKEN>'   # the token in the mounted Secret
 BASE='http://127.0.0.1:18080'
 ```
 
@@ -595,7 +601,32 @@ kubectl -n buildkit-service port-forward \
   service/buildkit-service-buildctl-daemon 18080:80
 ```
 
-The chart can also create a LoadBalancer Service, but it does not provide TLS:
+The chart can create a separate private LoadBalancer for clients in the same VPC. It targets the same daemon Pods as the ClusterIP Service and uses the same Bearer token. When enabled, Helm requires an internal LoadBalancer annotation. Choose the annotation for the controller in your cluster and configure any required source ACL.
+
+| Provider | Annotation | Value |
+| --- | --- | --- |
+| Alibaba Cloud ACK | `service.beta.kubernetes.io/alibaba-cloud-loadbalancer-address-type` | `intranet` |
+| Amazon EKS | `service.beta.kubernetes.io/aws-load-balancer-scheme` | `internal` |
+| Azure AKS | `service.beta.kubernetes.io/azure-load-balancer-internal` | `"true"` |
+| Google GKE | `networking.gke.io/load-balancer-type` | `Internal` |
+
+For example, on ACK:
+
+```yaml
+buildctlDaemon:
+  privateService:
+    enabled: true
+    name: buildctl-daemon-private
+    type: LoadBalancer
+    port: 80
+    targetPort: http
+    annotations:
+      service.beta.kubernetes.io/alibaba-cloud-loadbalancer-address-type: intranet
+```
+
+On Alibaba Cloud with ENI backends, set `privateService.allocateLoadBalancerNodePorts=false` and `service.beta.kubernetes.io/backend-type: eni`. A Kubernetes ClusterIP is not a VPC endpoint; use the private load balancer address for callers outside this Kubernetes cluster. Keep the Bearer token requirement on `/v1/*`.
+
+The optional public LoadBalancer is independent of the private one and also targets the same daemon Pods. Neither Service provides TLS:
 
 ```yaml
 buildctlDaemon:
@@ -611,14 +642,12 @@ buildctlDaemon:
     annotations: {}
 ```
 
-Use this only with an internal/private load balancer, or behind infrastructure
-that terminates HTTPS before traffic reaches the Service. Never send the Bearer
-token or source archives over public plain HTTP.
+For internet access, terminate HTTPS before traffic reaches the Service. Public plain HTTP exposes Bearer tokens and source archives in transit.
 
 Find the load balancer address:
 
 ```bash
-kubectl -n buildkit-service get svc buildctl-daemon-public
+kubectl -n buildkit-service get svc buildctl-daemon-private buildctl-daemon-public
 ```
 
 Call the HTTPS endpoint exposed by your TLS terminator:

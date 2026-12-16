@@ -178,7 +178,7 @@ The suite builds current sources and deploys them into an isolated kind cluster 
 
 ## Security
 
-`buildctl-daemon` accepts source archives and controls image builds. Keep it on a trusted network. The chart disables its public LoadBalancer by default; use port-forwarding for development or place an HTTPS ingress/reverse proxy in front of it for remote access. Never send the Bearer token over public plain HTTP, and never expose the pprof port publicly.
+`buildctl-daemon` accepts source archives and controls image builds. Keep it on a trusted network. The chart disables both optional LoadBalancers by default; use port-forwarding for development, a private LoadBalancer for same-VPC callers, or an HTTPS ingress/reverse proxy for internet access. Never send the Bearer token over public plain HTTP, and never expose the pprof port publicly.
 
 ## License
 

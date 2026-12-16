@@ -183,7 +183,7 @@ spec:
         {{- end }}
         - name: daemon-token
           secret:
-            secretName: {{ include "buildkit-service.buildctlDaemonSecretName" . }}
+            secretName: {{ include "buildkit-service.buildctlDaemonSecretName" . | quote }}
             items:
               - key: token
                 path: token

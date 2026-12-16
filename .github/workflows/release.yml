@@ -7,6 +7,16 @@ on:
       - master
     tags:
       - "v*"
+    # Chart and documentation changes do not change the published images.
+    # Tag pushes and workflow_dispatch remain available for explicit releases.
+    paths:
+      - .dockerignore
+      - go.mod
+      - go.sum
+      - "cmd/**"
+      - "internal/**"
+      - "pkg/**"
+      - "chart/images/**"
   workflow_dispatch:
 
 env:

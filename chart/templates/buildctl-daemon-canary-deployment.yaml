@@ -174,7 +174,7 @@ spec:
         {{- end }}
         - name: daemon-token
           secret:
-            secretName: {{ $tokenSecretName }}
+            secretName: {{ $tokenSecretName | quote }}
             items:
               - key: token
                 path: token

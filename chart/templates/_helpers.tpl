@@ -15,7 +15,11 @@
 {{- end -}}
 
 {{- define "buildkit-service.buildctlDaemonSecretName" -}}
+{{- if .Values.buildctlDaemon.auth.existingSecretName -}}
+{{- .Values.buildctlDaemon.auth.existingSecretName -}}
+{{- else -}}
 {{- printf "%s-token" (include "buildkit-service.buildctlDaemonName" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "buildkit-service.buildctlDaemonCanaryName" -}}

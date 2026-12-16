@@ -1,0 +1,58 @@
+{{- $settings := .Values.buildctlDaemon.privateService | default dict -}}
+{{- if and .Values.buildkit.enabled .Values.buildctlDaemon.enabled $settings.enabled }}
+{{- /* Helm --reuse-values can omit all of the defaults introduced with this Service. */}}
+{{- $defaults := dict
+  "name" "buildctl-daemon-private"
+  "type" "LoadBalancer"
+  "port" 80
+  "targetPort" "http"
+  "protocol" "TCP"
+  "externalTrafficPolicy" "Cluster"
+  "allocateLoadBalancerNodePorts" true
+}}
+{{- $service := mergeOverwrite $defaults $settings }}
+{{- if ne $service.type "LoadBalancer" }}
+{{- fail "buildctlDaemon.privateService.type must be LoadBalancer" }}
+{{- end }}
+{{- $annotations := $service.annotations | default dict }}
+{{- $internalAnnotations := dict
+  "service.beta.kubernetes.io/alibaba-cloud-loadbalancer-address-type" "intranet"
+  "service.beta.kubernetes.io/aws-load-balancer-scheme" "internal"
+  "service.beta.kubernetes.io/azure-load-balancer-internal" "true"
+  "networking.gke.io/load-balancer-type" "Internal"
+}}
+{{- $internal := false }}
+{{- range $key, $expected := $internalAnnotations }}
+  {{- if hasKey $annotations $key }}
+    {{- if not (deepEqual (get $annotations $key) $expected) }}
+      {{- fail (printf "buildctlDaemon.privateService.annotations requires %s: %q" $key $expected) }}
+    {{- end }}
+    {{- $internal = true }}
+  {{- end }}
+{{- end }}
+{{- if not $internal }}
+{{- fail "buildctlDaemon.privateService.annotations must include an internal LoadBalancer annotation for ACK, EKS, AKS, or GKE" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $service.name | quote }}
+  namespace: {{ include "buildkit-service.namespace" . }}
+  labels:
+    {{- include "buildkit-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: buildctl-daemon
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
+spec:
+  type: {{ $service.type }}
+  externalTrafficPolicy: {{ $service.externalTrafficPolicy }}
+  allocateLoadBalancerNodePorts: {{ $service.allocateLoadBalancerNodePorts }}
+  ports:
+    - name: {{ .Values.buildctlDaemon.container.portName }}
+      port: {{ $service.port }}
+      protocol: {{ $service.protocol }}
+      targetPort: {{ $service.targetPort }}
+  selector:
+    {{- include "buildkit-service.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: buildctl-daemon
+{{- end }}
