@@ -84,8 +84,9 @@ jobs:
         run: helm template chart/ --values chart/values-quickstart.yaml --set buildctlDaemon.auth.token=ci-lint-placeholder > /dev/null
       - name: Test BuildKit registry mirror routing
         run: bash chart/test-buildkitd-registry-mirrors-render.sh
-      - name: Test package-mirror metadata remapping and payload caching
-        run: python3 chart/test-package-mirror-remap.py
+      - uses: astral-sh/setup-uv@v10.1.0
+      - name: Test managed package routes and cache admission
+        run: uv run --locked python chart/test-package-mirror-remap.py
       - name: Test package-mirror autoscaling rendering
         run: bash chart/test-package-mirror-autoscaling-render.sh
       - name: Test package-mirror maven rendering

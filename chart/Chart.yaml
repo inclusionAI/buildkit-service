@@ -2,8 +2,10 @@ apiVersion: v2
 name: buildkit-service
 description: Helm chart for deploying the buildkit service workload
 type: application
-version: 0.1.0
+version: 0.1.1
 appVersion: "v1"
+annotations:
+  buildkit-service/apt-helper-tag: managed-a1ab6bead5bdbb9e8dc74ef898d230164fc52251
 home: https://github.com/inclusionAI/buildkit-service
 sources:
   - https://github.com/inclusionAI/buildkit-service

@@ -1,26 +1,83 @@
+{{- define "buildkit-service.mirrorLegacyPeers" -}}
+{{- $namespace := include "buildkit-service.packageMirror.namespace" . -}}
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $namespace }}
+{{- range .Values.packageMirror.networkPolicy.allowedNamespaces | default list }}
+{{- if ne . $namespace }}
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
 {{- if and .Values.packageMirror.enabled .Values.packageMirror.networkPolicy.enabled }}
-{{- $namespace := include "buildkit-service.packageMirror.namespace" . }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "buildkit-service.packageMirror.fullname" . }}-ingress
-  namespace: {{ $namespace }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
   labels:
     {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - key: buildkit-service/managed-apt
+        operator: DoesNotExist
   policyTypes:
     - Ingress
   ingress:
     - from:
+        {{- include "buildkit-service.mirrorLegacyPeers" . | nindent 8 }}
+{{- end }}
+{{- if .Values.packageMirror.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "buildkit-service.packageMirror.fullname" . }}-apt-ingress
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    # Sibling containers share the Pod IP. Preserve their existing ingress policy.
+    - ports:
+        - port: {{ .Values.packageMirror.pip.portName }}
+        - port: {{ .Values.packageMirror.npm.portName }}
+        {{- if .Values.packageMirror.metrics.enabled }}
+        - port: {{ .Values.packageMirror.metrics.portName }}
+        {{- end }}
+        {{- if not .Values.packageMirror.git.standalone }}
+        - port: {{ .Values.packageMirror.git.portName }}
+        {{- end }}
+      {{- if .Values.packageMirror.networkPolicy.enabled }}
+      from:
+        {{- include "buildkit-service.mirrorLegacyPeers" . | nindent 8 }}
+      {{- end }}
+    {{- if or .Values.buildkit.enabled .Values.packageMirror.aptYum.trustedSetupClients }}
+    - ports:
+        - port: {{ .Values.packageMirror.aptYum.portName }}
+      from:
+        {{- if .Values.buildkit.enabled }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $namespace }}
-        {{- range .Values.packageMirror.networkPolicy.allowedNamespaces | default list }}
-        {{- if ne . $namespace }}
+              kubernetes.io/metadata.name: {{ include "buildkit-service.namespace" . | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "buildkit-service.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: buildkitd
+        {{- end }}
+        {{- range .Values.packageMirror.aptYum.trustedSetupClients }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ . | quote }}
+              kubernetes.io/metadata.name: {{ required "trusted setup client namespace required" .namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- if or (not (kindIs "map" .podLabels)) (empty .podLabels) }}{{ fail "trusted setup client podLabels must be a nonempty map" }}{{ end }}
+              {{- toYaml .podLabels | nindent 14 }}
         {{- end }}
-        {{- end }}
+    {{- end }}
 {{- end }}

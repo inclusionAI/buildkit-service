@@ -154,6 +154,7 @@
       }
     },
     "aptYum": {
+      "trustedSetupClients": [{"namespace": "e2e", "podLabels": {"app": "package-setup-fixture"}}],
       "resources": {
         "requests": {
           "cpu": "100m",

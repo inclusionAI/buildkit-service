@@ -56,7 +56,8 @@
     "kind": "Pod",
     "metadata": {
       "name": "client",
-      "namespace": "e2e"
+      "namespace": "e2e",
+      "labels": {"app": "package-setup-fixture"}
     },
     "spec": {
       "containers": [

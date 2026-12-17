@@ -1,4 +1,6 @@
 {{- if .Values.packageMirror.enabled }}
+{{- if eq (int .Values.packageMirror.aptYum.port) 3143 }}{{ fail "aptYum.port 3143 is reserved for the loopback cache" }}{{ end -}}
+{{- if hasKey (.Values.packageMirror.podLabels | default dict) "buildkit-service/managed-apt" }}{{ fail "reserved package mirror Pod label buildkit-service/managed-apt" }}{{ end -}}
 {{- $cacheSize := toString .Values.packageMirror.pip.env.cacheSize -}}
 {{- $topologySpread := .Values.packageMirror.topologySpread | default dict -}}
 {{- $podAnnotations := mergeOverwrite (deepCopy (.Values.packageMirror.podAnnotations | default dict)) (.Values.packageMirror.deployment.podAnnotations | default dict) -}}
@@ -31,6 +33,7 @@ spec:
   template:
     metadata:
       labels:
+        buildkit-service/managed-apt: "true"
         {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 8 }}
         {{- with .Values.packageMirror.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -209,13 +212,48 @@ spec:
               subPath: verdaccio-config.yaml
         # ------------------------------------------------------------- apt+yum
         - name: apt-yum
-          image: {{ printf "%s:%s" .Values.packageMirror.aptYum.image.repository .Values.packageMirror.aptYum.image.tag }}
+          image: {{ include "buildkit-service.aptImage" . | quote }}
           imagePullPolicy: {{ .Values.packageMirror.aptYum.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.packageMirror.securityContext | nindent 12 }}
+          command: ["/usr/local/bin/apt-cacher-ng-managed"]
           env:
             - name: ACNG_NOFILE_LIMIT
               value: {{ .Values.packageMirror.aptYum.env.nofileLimit | quote }}
+          livenessProbe:
+            {{- omit .Values.packageMirror.aptYum.livenessProbe "path" | toYaml | nindent 12 }}
+            httpGet:
+              path: {{ .Values.packageMirror.aptYum.livenessProbe.path }}
+              port: {{ .Values.packageMirror.aptYum.port }}
+          resources:
+            {{- toYaml (default .Values.packageMirror.resources .Values.packageMirror.aptYum.resources) | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.packageMirror.persistence.enabled }}
+            - name: {{ include "buildkit-service.packageMirror.cacheVolumeName" . }}
+              mountPath: /var/cache/apt-cacher-ng
+              subPath: apt-cacher-ng
+            {{- else }}
+            - name: {{ include "buildkit-service.packageMirror.aptYumCacheVolumeName" . }}
+              mountPath: /var/cache/apt-cacher-ng
+            {{- end }}
+            - name: managed-acng
+              mountPath: /etc/package-mirror/acng
+              readOnly: true
+        - name: apt-front
+          image: {{ include "buildkit-service.aptImage" . | quote }}
+          imagePullPolicy: {{ .Values.packageMirror.aptYum.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.packageMirror.securityContext | nindent 12 }}
+          command: ["/usr/sbin/nginx", "-c", "/etc/package-mirror/apt-front.conf", "-g", "daemon off;", "-e", "stderr"]
+          volumeMounts:
+            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
+              mountPath: /etc/package-mirror/apt-front.conf
+              subPath: apt-front.conf
+              readOnly: true
+          resources:
+            {{- $frontBudget := dict "cpu" "250m" "memory" "64Mi" }}
+            {{- $frontDefaults := dict "requests" $frontBudget "limits" (deepCopy $frontBudget) }}
+            {{- toYaml (mergeOverwrite $frontDefaults (.Values.packageMirror.aptYum.frontResources | default dict)) | nindent 12 }}
           ports:
             - name: {{ .Values.packageMirror.aptYum.portName }}
               containerPort: {{ .Values.packageMirror.aptYum.port }}
@@ -249,26 +287,6 @@ spec:
             failureThreshold: {{ .Values.packageMirror.aptYum.startupProbe.failureThreshold }}
             successThreshold: {{ .Values.packageMirror.aptYum.startupProbe.successThreshold }}
           {{- end }}
-          resources:
-            {{- toYaml (default .Values.packageMirror.resources .Values.packageMirror.aptYum.resources) | nindent 12 }}
-          volumeMounts:
-            {{- if .Values.packageMirror.persistence.enabled }}
-            - name: {{ include "buildkit-service.packageMirror.cacheVolumeName" . }}
-              mountPath: /var/cache/apt-cacher-ng
-              subPath: apt-cacher-ng
-            {{- else }}
-            - name: {{ include "buildkit-service.packageMirror.aptYumCacheVolumeName" . }}
-              mountPath: /var/cache/apt-cacher-ng
-            {{- end }}
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/zz-package-mirror.conf
-              subPath: acng-package-mirror.conf
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/backends_debian
-              subPath: backends_debian
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/backends_ubuntu
-              subPath: backends_ubuntu
         # ----------------------------------------------------------------- git
         {{- if not .Values.packageMirror.git.standalone }}
         {{- include "buildkit-service.packageMirror.gitContainer" . | nindent 8 }}
@@ -418,6 +436,12 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        - name: managed-acng
+          configMap:
+            name: {{ include "buildkit-service.packageMirror.fullname" . }}
+            items:
+              - key: acng-package-mirror.conf
+                path: managed.conf
         - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
           configMap:
             name: {{ include "buildkit-service.packageMirror.fullname" . }}

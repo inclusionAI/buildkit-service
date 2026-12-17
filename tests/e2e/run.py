@@ -449,7 +449,8 @@ class Run:
         values['image'] = self.state['images']['service']['tag']
         for dep, section in [('apt', 'aptYum'), ('git', 'git'), ('pip', 'pip'), ('npm', 'npm'), ('maven', 'maven'), ('registry', 'registry')]:
             tag = self.state['images'][dep]['tag']
-            values['packageMirror'][section]['image'] = {'repository': tag.split(':')[0], 'tag': 'test', 'pullPolicy': 'Never'}
+            tag_key = 'managedTag' if dep == 'apt' else 'tag'
+            values['packageMirror'][section]['image'] = {'repository': tag.split(':')[0], tag_key: 'test', 'pullPolicy': 'Never'}
         values_path = self.directory / 'values.json'
         values_path.write_text(json.dumps(values, indent=2))
         self.command(['helm', 'template', 'e2e', 'chart', '-n', 'e2e', '-f', values_path], name='helm-render')

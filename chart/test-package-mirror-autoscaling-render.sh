@@ -49,7 +49,7 @@ assert_absent "kind: HorizontalPodAutoscaler" "$tmp_dir/default.yaml"
 assert_contains "  replicas: 20" "$tmp_dir/default-deployment.yaml"
 assert_contains 'cluster-autoscaler.kubernetes.io/safe-to-evict: "true"' "$tmp_dir/default-deployment.yaml"
 assert_count 3 "          startupProbe:" "$tmp_dir/default-deployment.yaml"
-assert_count 5 "            requests:" "$tmp_dir/default-deployment.yaml"
+assert_count 6 "            requests:" "$tmp_dir/default-deployment.yaml"
 assert_count 4 "      timeoutSeconds: 900" "$tmp_dir/services.yaml"
 assert_absent "cluster-autoscaler.kubernetes.io/safe-to-evict" "$tmp_dir/git.yaml"
 assert_absent "cluster-autoscaler.kubernetes.io/safe-to-evict" "$tmp_dir/registry.yaml"
@@ -99,7 +99,7 @@ helm template package-mirror-quickstart "$chart_dir" "${common_args[@]}" \
   --values "$chart_dir/values-quickstart.yaml" \
   --show-only templates/package-mirror-deployment.yaml > "$tmp_dir/quickstart-deployment.yaml"
 assert_contains "  replicas: 1" "$tmp_dir/quickstart-deployment.yaml"
-assert_count 5 "            requests:" "$tmp_dir/quickstart-deployment.yaml"
+assert_count 6 "            requests:" "$tmp_dir/quickstart-deployment.yaml"
 
 if helm template package-mirror-test "$chart_dir" "${common_args[@]}" \
   --set packageMirror.autoscaling.enabled=true \

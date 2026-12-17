@@ -8,11 +8,7 @@ apt, yum/dnf, apk, git, Maven, and Docker/BuildKit `FROM` image pulls.
 
 Use the minimal setup below in your images. By default the Services live in the `package-mirror` namespace and listen on port 80. If you set `packageMirror.namespaceOverride`, use that namespace in the client URLs and in the BuildKit release's registry mirror values.
 
-The chart ships an opt-in ingress NetworkPolicy
-(`packageMirror.networkPolicy.enabled`). When enabled it allows clients from
-the package-mirror namespace itself and `buildkit-service`; add other trusted
-client namespaces through `packageMirror.networkPolicy.allowedNamespaces`
-before enabling it, or cross-namespace clients lose cache access.
+The chart always renders a NetworkPolicy for the APT/YUM/APK port. It admits the BuildKit worker Pods in this release and the explicit namespace and Pod label pairs in `packageMirror.aptYum.trustedSetupClients`. For a separately installed worker release, add its actual namespace and worker Pod labels to this list. Protect the labels and Pod creation with cluster admission and RBAC. The optional `packageMirror.networkPolicy.enabled` policy controls the other backends.
 
 The cache Services are unauthenticated plain HTTP endpoints intended only for
 a trusted cluster network. Do not expose them publicly. Use Kubernetes
@@ -110,14 +106,7 @@ instead of breaking `apt-get update`.
 Default restore targets: Debian `http://deb.debian.org/debian`, Debian Security
 `http://security.debian.org/debian-security`, Ubuntu
 `http://archive.ubuntu.com/ubuntu`. If your environment requires a fixed
-corporate upstream mirror, change `APT_DEBIAN` / `APT_DEBIAN_SECURITY` /
-`APT_UBUNTU` at the top of the script. Do NOT additionally rewrite sources to
-`http://apt-yum.package-mirror.svc.cluster.local/debian` or `.../ubuntu`.
-
-Without this restoration, apt requests can become self-referential ("access
-apt-yum through the apt-yum proxy"), typically failing with
-`500 Domain Not Found`, `TooManyRequests`, or
-`Remote end closed connection`.
+corporate upstream mirror, set the chart's origin URL and use the managed route, or keep the documented HTTP alias and map it to the corporate origin. Run package installation during a trusted preparation step. For network-isolated evaluations, persist the installed files into the runtime image and omit public fallback URLs.
 
 yum/dnf fallback requires per-repo multi-`baseurl` configuration that a generic
 snippet cannot infer reliably; see the yum/dnf section below.
@@ -208,27 +197,7 @@ EOF
 apt-get update
 ```
 
-Never rewrite sources to `apt-yum.package-mirror.svc.cluster.local` and
-configure `Acquire::http::Proxy` / `Proxy-Auto-Detect` at the same time — pick
-one. `apt-yum` is an HTTP proxy for Debian/Ubuntu upstreams; it is not itself a
-Debian repository rooted at `/debian` or `/ubuntu`. Use proxy mode for those
-distributions.
-
-Wrong:
-
-```text
-# Do not combine these
-deb http://apt-yum.package-mirror.svc.cluster.local/debian bookworm main
-Acquire::http::Proxy "http://apt-yum.package-mirror.svc.cluster.local";
-```
-
-Right:
-
-```text
-# Sources keep the real upstream; only the proxy is configured
-deb http://deb.debian.org/debian bookworm main
-Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";
-```
+For a fixed APT source in a preparation Pod, use the internal `/debian`, `/debian-security` or `/ubuntu` repository URL and clear the APT proxy for that Service. Alternatively keep the canonical HTTP distro sources with the APT proxy above. The front end accepts those aliases and maps them to the operator-configured origin. Clients using HTTPS sources through an HTTP proxy must migrate to one of these forms. Keep package and repository signature verification enabled.
 
 ### yum / dnf
 
@@ -470,16 +439,14 @@ isolation in the normal case without permanent Pending during node shortage.
 |-------|-----------|----------------|---------|--------------|------------------|
 | pip | [proxpi](https://github.com/EpicWink/proxpi) | 5000 | `pip` | 80 | `https://pypi.org/simple/` |
 | npm | [verdaccio](https://verdaccio.org/) | 4873 | `npm` | 80 | `https://registry.npmjs.org/` |
-| apt + yum | [apt-cacher-ng](https://www.unix-ag.uni-kl.de/~bloch/acng/) (self-built 3.7.5 image) | 3142 | `apt-yum` | 80 | `http://mirrors.edge.kernel.org` |
-| apk | Same container as apt/yum | 3142 | `apk` | 80 | `http://dl-cdn.alpinelinux.org/alpine` |
+| apt + yum | [apt-cacher-ng](https://www.unix-ag.uni-kl.de/~bloch/acng/) (self-built 3.7.5 image) | 3142 | `apt-yum` | 80 | `https://mirrors.edge.kernel.org` |
+| apk | Same container as apt/yum | 3142 | `apk` | 80 | `https://dl-cdn.alpinelinux.org/alpine` |
 | git | Self-built git-cache (`git clone --mirror` + `git-http-backend`) | 8080 | `git` | 80 | Any valid host (first URL segment) |
 | Maven | [Reposilite](https://reposilite.com/) 3.6+ | 8081 | `maven` | 80 | `https://repo.maven.apache.org/maven2/` |
 | registry | Docker Distribution pull-through cache | 5000 | `registry-<name>` | 80 | Configured in the `registries` section |
 | metrics | Python exporter | 9090 | `metrics` | 80 | Local cache dirs and health checks |
 
-apt, yum/dnf, and apk share one apt-cacher-ng container (port 3142): apk is
-plain HTTP fetching of static files (`APKINDEX.tar.gz` + `.apk`), cached via
-`Remap-alpine` and file-pattern extensions, no extra component needed.
+Both Services select the same NGINX front end on port 3142. It validates the raw request before cache access and forwards the approved repository path to apt-cacher-ng at `127.0.0.1:3143`. The cache loads one projected configuration directory and uses fixed Debian, Debian Security, Ubuntu, CentOS, EPEL, Fedora and Alpine origins.
 
 git-cache is not a plain HTTP proxy. Git smart HTTP packs are generated by
 `git-upload-pack`, so generic HTTP caches (nginx/squid/varnish) cannot cache
@@ -544,7 +511,7 @@ workflow. Verify both tags before installation:
 
 ```bash
 docker manifest inspect \
-  ghcr.io/inclusionai/buildkit-service/apt-cacher-ng:latest >/dev/null
+  ghcr.io/inclusionai/buildkit-service/apt-cacher-ng:managed-$(git rev-parse HEAD:chart/images/apt-cacher-ng) >/dev/null
 docker manifest inspect \
   ghcr.io/inclusionai/buildkit-service/git-cache:latest >/dev/null
 ```
@@ -564,7 +531,7 @@ When using those fork images, append these flags to the Helm command below:
 
 ```bash
 --set-string packageMirror.aptYum.image.repository="$HELPER_PREFIX/apt-cacher-ng" \
---set-string packageMirror.aptYum.image.tag=dev \
+--set-string packageMirror.aptYum.image.managedTag=dev \
 --set-string packageMirror.git.image.repository="$HELPER_PREFIX/git-cache" \
 --set-string packageMirror.git.image.tag=dev
 ```
@@ -815,9 +782,9 @@ All on port 80.
 
 - pip upstream: `--set packageMirror.pip.env.indexUrl=https://pypi.org/simple/`
 - npm upstream: `--set packageMirror.npm.env.upstreamUrl=https://registry.npmjs.org/`
-- apt upstream: `--set packageMirror.aptYum.env.aptMirror=http://mirrors.edge.kernel.org`
+- apt upstream: `--set packageMirror.aptYum.env.aptMirror=https://mirrors.edge.kernel.org`
 - yum upstream: `--set packageMirror.aptYum.env.centosMirror=...` / `--set packageMirror.aptYum.env.epelMirror=...`
-- apk upstream: `--set packageMirror.aptYum.env.alpineMirror=http://dl-cdn.alpinelinux.org/alpine`
+- apk upstream: `--set packageMirror.aptYum.env.alpineMirror=https://dl-cdn.alpinelinux.org/alpine`
 - git refresh TTL: `--set packageMirror.git.env.cacheTtlSeconds=300`
 - git max active requests per pod: `--set packageMirror.git.env.maxActiveRequests=8`
 - git busy-wait timeout: `--set packageMirror.git.env.busyTimeoutSeconds=30`
@@ -847,17 +814,8 @@ into ConfigMaps and mounted read-only.
   `sessionAffinity: ClientIP` keeps a client on one replica to avoid
   cross-replica cache inconsistency.
 - pip/proxpi runs a single gunicorn worker with 8 threads. Slow upstream reads can saturate the threads and briefly time out `/health`. Liveness tolerates about five minutes of consecutive failures, and readiness stays sensitive. Scale threads within the worker because proxpi keeps its index and file bookkeeping in-process.
-- apt/yum content is only cached when the upstream is HTTP; HTTPS is tunnelled
-  via CONNECT and passes through uncached. Default remap upstreams are all
-  HTTP.
-- apt clients should use **proxy mode** (real sources + proxy config). Combining
-  rewritten sources with a proxy produces self-referential requests, visible in
-  acng logs as `apt-yum.../debian/... [HTTP error, code: 500]` and client-side
-  as `500 Domain Not Found` / `TooManyRequests` / `Remote end closed
-  connection`.
-- The chart disables caching of self-referential requests via
-  `DontCacheRequested` as a server-side backstop; clients must still use proxy
-  mode.
+- Configure each package origin to its final repository URL. Redirects are rejected, including during metadata fetches. The cache connects to approved HTTPS origins itself. The client-facing protocol is HTTP GET or HEAD.
+- Configure YUM/DNF with fixed internal `baseurl` entries and disable external `mirrorlist` or `metalink` entries for that repo. Point APK at the internal `/alpine` route. Keep distro signature checks enabled.
 - The chart also disables caching of index metadata (`InRelease` / `Release` /
   `Release.gpg` / `dists/*/(Packages|Sources|Contents|Translation-*)` /
   `repodata/*` / `APKINDEX.tar.gz`) to avoid stale-metadata races that surface
@@ -888,18 +846,31 @@ into ConfigMaps and mounted read-only.
   backend; expect a brief window where it is unavailable while Reposilite
   reinitializes.
 
-## Docker regression test
+## Upgrading the managed package routes
 
-Run `python3 chart/test-package-mirror-remap.py` from the repository root with
-Docker and Python 3.12+. Helm is used locally when available, otherwise a public
-Helm container renders the chart. The test builds apt-cacher-ng from this
-checkout, starts a local changing HTTP upstream that rejects duplicate Host
-headers, checks metadata freshness and
-`.deb` / `.apk` cache reuse, then removes its containers, network and image tag.
-Initial image builds/downloads require public network access; no Kubernetes
-cluster, cloud registry credentials or external test harness is required.
+Publish the helper and verify its availability before upgrading. With no override, both APT containers use the `managed-<git-tree>` tag in the chart annotations. The release workflow derives this tag from the helper build context and leaves the historical APT `latest` tag in place for older chart revisions. The same source can be rebuilt with newer Debian packages. To pin exact bytes, set `packageMirror.aptYum.image.digest` to the published registry manifest digest.
 
-To run the same checks against an older chart, use `--chart-dir PATH`. For a
-negative-control comparison that also runs the current chart, use
-`--baseline-ref REF`; it requires the old chart to reproduce both metadata
-failures before checking the current chart.
+When reusing old values, an absent tag or the historical `latest` selects the new chart tag in the configured repository. A custom legacy tag requires an explicit `image.managedTag` for the rebuilt helper, or its verified `image.digest`. With `IfNotPresent` or `Never`, use a fresh versioned tag or preload the exact pinned digest on each node. The previous image lacks the managed entrypoint. Deploy to a separate canary namespace or service first, with the final repository URLs and a disposable cache. Route changes select a new cache directory, including on an existing PVC. Allow space for a cold cache and quarantine old cache data for later operator review. The chart retains the legacy mirror URL settings and adds `debianSecurityMirror`.
+
+Use separate workload identities for installation and execution. For a dedicated setup Job, the following values admit Pods with the specified label inside the named namespace.
+
+```yaml
+packageMirror:
+  aptYum:
+    trustedSetupClients:
+      - namespace: package-preparation
+        podLabels:
+          app: package-installer
+```
+
+Verify both Service aliases with your enforcing CNI. Inspect the source identity it sees from a real Dockerfile RUN and a separate preparation Job. Confirm an evaluation Pod in the same namespace and a similarly labeled Pod in another namespace cannot open the mirror port. Check for additive NetworkPolicies, shared gateways, host-network workloads and node SNAT. A shared Pod identity cannot distinguish a preparation phase from an evaluation phase. Use separate Pods or a prebuilt runtime image in that deployment.
+
+Restrict upstream egress at a dedicated repository gateway or a separate workload identity to approved mirrors and trusted DNS. Standard Kubernetes NetworkPolicy selects Pods, and this cache shares its network namespace with other backends. A Pod-wide DNS/HTTPS allow rule cannot express a per-repository restriction. Verify upstream DNS, egress policy and packet source at each site before promotion.
+
+The APT policy selects the existing Deployment labels, so an enforcing CNI can restrict existing Pods as soon as it applies the policy. A legacy namespace-wide allow policy may still admit traffic to old Pods. Drain the old Service endpoints before admitting evaluation traffic. Existing Pods retain the old handler during a rolling upgrade. On package failures, keep the constrained endpoint or suspend the runtime grant and serve prepared images while correcting the origin or workload selector. A rollback to a historical chart requires prior isolation of that endpoint from runtime clients.
+
+## Isolated package mirror regression
+
+With Helm, Docker and the repository Python dependencies, run `uv run --locked python chart/test-package-mirror-remap.py`. The script builds the production Dockerfile and runs its two rendered commands in separate containers sharing a loopback-only network. A separate Python fixture checks the mounted configuration, fresh metadata, cache admission and redirects. Use `--helper-image REPO:TAG --client-image REF` to repeat with preloaded local images. The preparation phase can download dependencies. To run against an isolated local root filesystem, use `--prepare DIR` to generate the mounted configs and `--exercise` inside that filesystem and its private network namespace. Use `--chart-dir PATH` for a compatible checkout. The optional `--baseline-ref REF` checks the historical chart by rendering its configuration.
+
+The loopback fixture fetches each approved package twice and requires one origin request. A second repository serves a synthetic package at the same path. A direct control fetch proves it exists, then requests through the mirror must fail without another connection to that repository. The checks also cover an old cache entry and an upstream redirect.
