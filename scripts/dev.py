@@ -166,7 +166,9 @@ class Dev:
             result = self.command('docker', 'image', 'ls', '--quiet', '--no-trunc', tag).strip()
             if not result:
                 return False
-        return True
+        # Retained environments can still contain a pre-managed APT image.
+        command = self.command('docker', 'image', 'inspect', '--format', '{{json .Config.Cmd}}', images['apt'])
+        return json.loads(command) == ['/usr/local/bin/apt-cacher-ng-managed']
 
     def build_images(self):
         generation = uuid.uuid4().hex[:8]
@@ -280,7 +282,9 @@ class Dev:
         values['image'] = self.state['images']['service']
         for name, section in [('apt', 'aptYum'), ('git', 'git'), ('pip', 'pip'), ('npm', 'npm'), ('maven', 'maven')]:
             repository, tag = self.state['images'][name].rsplit(':', 1)
-            values['packageMirror'][section]['image'].update(repository=repository, tag=tag)
+            image = values['packageMirror'][section]['image']
+            image['repository'] = repository
+            image['managedTag' if name == 'apt' else 'tag'] = tag
         path = DIRECTORY / 'values.json'
         path.write_text(json.dumps(values, indent=2))
         self.command('helm', 'upgrade', '--install', 'buildkit-service', ROOT / 'chart', '-n', NAMESPACE,

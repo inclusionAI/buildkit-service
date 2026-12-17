@@ -9,4 +9,7 @@ set -eu
 # process crash and potentially corrupted partial cache files.
 ulimit -n "${ACNG_NOFILE_LIMIT:-1024}"
 
-exec /usr/sbin/apt-cacher-ng -c /etc/apt-cacher-ng ForeGround=1
+test -s /etc/package-mirror/acng/managed.conf
+# Keep the listener and egress boundary even if a mounted directive is omitted.
+exec /usr/sbin/apt-cacher-ng -c /etc/package-mirror/acng ForeGround=1 \
+    BindAddress=127.0.0.1 Port=3143 'PassThroughPattern=^$' ForceManaged=1 RedirMax=0

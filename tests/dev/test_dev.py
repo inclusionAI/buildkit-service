@@ -25,6 +25,9 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(runner.images_available())
         runner.command.assert_not_called()
         runner.state['images']['maven'] = 'maven:loaded'
+        runner.command.return_value = '["/usr/local/bin/apt-cacher-ng-entrypoint"]'
+        self.assertFalse(runner.images_available())
+        runner.command.return_value = '["/usr/local/bin/apt-cacher-ng-managed"]'
         self.assertTrue(runner.images_available())
 
     def test_missing_cached_tool_reports_setup_without_system_fallback(self):

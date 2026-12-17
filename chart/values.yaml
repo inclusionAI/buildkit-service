@@ -509,8 +509,8 @@ packageMirror:
   namespaceOverride: package-mirror
 
   networkPolicy:
-    # Opt-in ingress NetworkPolicy. When enabled it admits clients from the
-    # package-mirror namespace itself plus allowedNamespaces. Leave disabled
+    # Additional ingress policy for other backends. It admits clients from
+    # the package-mirror namespace itself plus allowedNamespaces. Leave disabled
     # until every consumer namespace is enumerated, or cross-namespace
     # clients (for example batch build runner Pods) lose cache access.
     enabled: false
@@ -768,7 +768,7 @@ packageMirror:
       failureThreshold: 30
       successThreshold: 1
   
-  # apt + yum + apk cache, all served by a single apt-cacher-ng instance on one port.
+  # The two Services share a managed HTTP front end and one loopback cache.
   aptYum:
     serviceName: apt-yum
     image:
@@ -777,8 +777,17 @@ packageMirror:
       # ("buffer overflow detected", exit 139), causing sporadic apt timeouts.
       # Built from chart/images/apt-cacher-ng/Dockerfile.
       repository: ghcr.io/inclusionai/buildkit-service/apt-cacher-ng
-      tag: latest
+      # Empty selects the version in Chart.yaml. Override for a rebuilt helper.
+      managedTag: ""
+      # Set a registry manifest digest to pin exact image bytes.
+      digest: ""
       pullPolicy: Always
+    # Add setup Pods only in namespaces with admission-controlled workload labels.
+    trustedSetupClients: []
+    # - namespace: package-preparation
+    #   podLabels: {app: package-installer}
+    # Default frontend request and limit: 250m CPU, 64Mi memory.
+    frontResources: {}
     portName: apt
     port: 3142
     protocol: TCP
@@ -793,16 +802,16 @@ packageMirror:
         ephemeral-storage: 160Gi
     env:
       # Debian/Ubuntu upstream mirror used as the default remap target for apt.
-      # Must serve /debian and /ubuntu paths on one host. Use HTTP upstreams so
-      # apt-cacher-ng actually caches the packages (HTTPS is tunnelled via
-      # CONNECT and passes through uncached).
-      aptMirror: http://mirrors.edge.kernel.org
+      # Must serve /debian and /ubuntu paths on one host.
+      # Fixed HTTP or HTTPS origins must serve files directly without redirects.
+      aptMirror: https://mirrors.edge.kernel.org
+      debianSecurityMirror: https://deb.debian.org/debian-security
       # CentOS/EPEL/Fedora upstream mirrors used as the default remap targets for yum/dnf.
-      centosMirror: http://mirrors.edge.kernel.org/centos
-      epelMirror: http://mirrors.edge.kernel.org/fedora-epel
-      fedoraMirror: http://mirrors.edge.kernel.org/fedora
+      centosMirror: https://mirrors.edge.kernel.org/centos
+      epelMirror: https://mirrors.edge.kernel.org/fedora-epel
+      fedoraMirror: https://mirrors.edge.kernel.org/fedora
       # Alpine upstream mirror used as the remap target for apk.
-      alpineMirror: http://dl-cdn.alpinelinux.org/alpine
+      alpineMirror: https://dl-cdn.alpinelinux.org/alpine
       # apt-cacher-ng cache expiration in days.
       expThreshold: 30
       # apt-cacher-ng uses select(2) internally and can abort with
