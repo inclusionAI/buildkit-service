@@ -16,8 +16,10 @@ class ChartTests(unittest.TestCase):
         cls.helm=shutil.which('helm') or str(ROOT/'artifacts/e2e-tools/bin/helm')
         if not Path(cls.helm).is_file():raise unittest.SkipTest('Run make e2e-setup to install Helm')
 
-    def render(self, *settings, chart='chart', string_settings=(), annotations=None):
-        args=[self.helm,'template','test',str(chart),'--set','buildctlDaemon.auth.token=validation-placeholder']
+    def render(self, *settings, chart='chart', string_settings=(), annotations=None, inline_token=True):
+        args = [self.helm, 'template', 'test', str(chart)]
+        if inline_token:
+            args.extend(['--set', 'buildctlDaemon.auth.token=validation-placeholder'])
         for setting in settings:args.extend(['--set',setting])
         for setting in string_settings:
             args.extend(['--set-string', setting])
@@ -39,6 +41,7 @@ class ChartTests(unittest.TestCase):
             'buildctlDaemonCanary.enabled=true',
             'buildctlDaemonCanary.image=buildctl-daemon:canary',
             string_settings=('buildctlDaemon.auth.existingSecretName=123',),
+            inline_token=False,
         )
         secrets = {d['metadata']['name'] for d in docs if d.get('kind') == 'Secret'}
         self.assertNotIn('123', secrets)
@@ -50,6 +53,30 @@ class ChartTests(unittest.TestCase):
                 secret = next(v['secret'] for v in volumes if v['name'] == 'daemon-token')
                 self.assertEqual(secret['secretName'], '123')
                 self.assertEqual(secret['items'], [{'key': 'token', 'path': 'token'}])
+
+    def test_daemon_requires_a_token_unless_a_secret_is_supplied(self):
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.render(inline_token=False)
+        self.assertIn('buildctlDaemon.auth.token is required', failure.exception.stderr)
+
+    def test_external_daemon_secret_preserves_canary_override(self):
+        docs = self.render(
+            'buildctlDaemon.auth.existingSecretName=primary-token',
+            'buildctlDaemonCanary.enabled=true',
+            'buildctlDaemonCanary.image=buildctl-daemon:canary',
+            'buildctlDaemonCanary.tokenSecretName=canary-token',
+            inline_token=False,
+        )
+        mounted = {
+            doc['metadata']['name']: volume['secret']['secretName']
+            for doc in docs if doc['kind'] == 'Deployment'
+            for volume in doc['spec']['template']['spec'].get('volumes', [])
+            if volume['name'] == 'daemon-token'
+        }
+        self.assertEqual(mounted, {
+            'buildkit-service-buildctl-daemon': 'primary-token',
+            'buildkit-service-buildctl-daemon-canary': 'canary-token',
+        })
 
     def test_private_daemon_service_is_opt_in_and_targets_same_pods(self):
         default=self.render()
