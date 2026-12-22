@@ -8,11 +8,17 @@ apt, yum/dnf, apk, git, Maven, and Docker/BuildKit `FROM` image pulls.
 
 Use the minimal setup below in your images. By default the Services live in the `package-mirror` namespace and listen on port 80. If you set `packageMirror.namespaceOverride`, use that namespace in the client URLs and in the BuildKit release's registry mirror values.
 
-The chart ships an opt-in ingress NetworkPolicy
-(`packageMirror.networkPolicy.enabled`). When enabled it allows clients from
-the package-mirror namespace itself and `buildkit-service`; add other trusted
-client namespaces through `packageMirror.networkPolicy.allowedNamespaces`
-before enabling it, or cross-namespace clients lose cache access.
+By default (`packageMirror.aptYum.networkPolicy.enabled=true`), the chart
+renders `package-mirror-apt-ingress` to restrict the APT/YUM/APK port to the
+BuildKit worker Pods in the same release plus explicit namespace and Pod label
+pairs in `packageMirror.aptYum.trustedSetupClients`. For a mirror-only release
+(`buildkit.enabled=false`), pass `-f ./chart/values-separate-workers.yaml` (or
+configure `trustedSetupClients`); rendering fails fast by default if no trusted
+clients are configured unless `packageMirror.aptYum.networkPolicy.allowNoClients=true`
+or `packageMirror.aptYum.networkPolicy.enabled=false` is explicitly set (the
+latter acts as an instant NetworkPolicy-only escape hatch with zero Pod
+restarts). The optional `packageMirror.networkPolicy.enabled` policy controls
+the other backends.
 
 The cache Services are unauthenticated plain HTTP endpoints intended only for
 a trusted cluster network. Do not expose them publicly. Use Kubernetes
@@ -80,9 +86,24 @@ RUN set -eux; \
             "$f"; \
         done; \
       done; \
-      printf '#!/bin/sh\nH=%s\nif command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && timeout 2 bash -c "</dev/tcp/$H/80" 2>/dev/null; then\n  echo "http://$H"\nelse\n  echo DIRECT\nfi\n' "$AY" > /usr/local/bin/apt-proxy-detect; \
+      printf '%s\n' \
+        '#!/bin/sh' \
+        "H=$AY" \
+        'case "${1:-}" in' \
+        '  http://deb.debian.org/debian|http://deb.debian.org/debian/*|http://deb.debian.org:80/debian|http://deb.debian.org:80/debian/*) ;;' \
+        '  http://security.debian.org/debian-security|http://security.debian.org/debian-security/*|http://security.debian.org:80/debian-security|http://security.debian.org:80/debian-security/*) ;;' \
+        '  http://deb.debian.org/debian-security|http://deb.debian.org/debian-security/*|http://deb.debian.org:80/debian-security|http://deb.debian.org:80/debian-security/*) ;;' \
+        '  http://archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu/*|http://archive.ubuntu.com:80/ubuntu|http://archive.ubuntu.com:80/ubuntu/*) ;;' \
+        '  http://security.ubuntu.com/ubuntu|http://security.ubuntu.com/ubuntu/*|http://security.ubuntu.com:80/ubuntu|http://security.ubuntu.com:80/ubuntu/*) ;;' \
+        '  *) echo DIRECT; exit 0 ;;' \
+        'esac' \
+        'if command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && timeout 2 bash -c "</dev/tcp/$H/80" 2>/dev/null; then' \
+        '  echo "http://$H"' \
+        'else' \
+        '  echo DIRECT' \
+        'fi' > /usr/local/bin/apt-proxy-detect; \
       chmod +x /usr/local/bin/apt-proxy-detect; \
-      printf 'Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";\n' > /etc/apt/apt.conf.d/01proxy; \
+      printf 'Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";\nAcquire::https::Proxy "DIRECT";\n' > /etc/apt/apt.conf.d/01proxy; \
       printf 'Acquire::http::Timeout "30";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/80retries; \
     fi; \
     for f in /etc/dnf/dnf.conf /etc/yum.conf; do \
@@ -97,15 +118,26 @@ RUN set -eux; \
 
 This script requires root; place it before any `USER` switch in the Dockerfile.
 
-The apt section uses the recommended **proxy mode**: only
-`Acquire::http::Proxy-Auto-Detect` is configured, and
-`/etc/apt/sources.list` / `/etc/apt/sources.list.d/*.sources` keep pointing at
-real upstreams. The script scans both classic `.list` and deb822 `.sources`
-files; if an earlier layer already rewrote sources to
-`apt-yum.package-mirror.svc.cluster.local` (with or without `:80`), it restores
-the real upstream to avoid self-referential requests. `apt-proxy-detect` runs
-with `/bin/sh`; if the image lacks `bash` or `timeout` it returns `DIRECT`
-instead of breaking `apt-get update`.
+The apt section uses the recommended **proxy mode**:
+`Acquire::http::Proxy-Auto-Detect` routes only the managed HTTP repository
+aliases (`deb.debian.org/debian`, `security.debian.org/debian-security`,
+`deb.debian.org/debian-security`, `archive.ubuntu.com/ubuntu`,
+`security.ubuntu.com/ubuntu`) to `apt-yum` while returning `DIRECT` for
+unmanaged/third-party HTTP URLs, and `Acquire::https::Proxy "DIRECT";` ensures
+HTTPS repositories never send `CONNECT` tunnels to the mirror (which rejects
+`CONNECT` with `403`). `/etc/apt/sources.list` and
+`/etc/apt/sources.list.d/*.sources` keep pointing at real upstreams. The script
+scans both classic `.list` and deb822 `.sources` files; if an earlier layer
+already rewrote sources to `apt-yum.package-mirror.svc.cluster.local` (with or
+without `:80`), it restores the real upstream to avoid self-referential
+requests. `apt-proxy-detect` runs with `/bin/sh`; if the image lacks `bash` or
+`timeout` it returns `DIRECT` instead of breaking `apt-get update`. Note that
+APT caches `Proxy-Auto-Detect` results per target host (not per full path)
+within a single invocation: for the built-in Debian/Ubuntu hosts all standard
+paths on a given host are managed, while if a single custom host mixes managed
+and unmanaged paths on HTTP, either register the extra path in
+`packageMirror.aptYum.extraAliases` / `extraRoutes` or serve the unmanaged path
+over HTTPS (`DIRECT`).
 
 Default restore targets: Debian `http://deb.debian.org/debian`, Debian Security
 `http://security.debian.org/debian-security`, Ubuntu
@@ -181,15 +213,26 @@ for fallback.
 
 ### apt
 
-Recommended proxy mode: keep real upstreams in sources and use
-`Proxy-Auto-Detect` to fall back to direct access when the mirror is
-unreachable.
+Recommended proxy mode: keep real upstreams in sources, use
+`Proxy-Auto-Detect` to route only managed HTTP aliases through `apt-yum` (with
+automatic `DIRECT` fallback when unreachable or for third-party repos), and set
+`Acquire::https::Proxy "DIRECT";` so HTTPS sources connect directly rather than
+attempting rejected `CONNECT` tunnels. Note that APT caches `Proxy-Auto-Detect`
+decisions per host within an invocation.
 
 ```bash
 cat > /usr/local/bin/apt-proxy-detect <<'EOF'
-#!/bin/bash
+#!/bin/sh
 H=apt-yum.package-mirror.svc.cluster.local
-if timeout 2 bash -c "</dev/tcp/$H/80" 2>/dev/null; then
+case "${1:-}" in
+  http://deb.debian.org/debian|http://deb.debian.org/debian/*|http://deb.debian.org:80/debian|http://deb.debian.org:80/debian/*) ;;
+  http://security.debian.org/debian-security|http://security.debian.org/debian-security/*|http://security.debian.org:80/debian-security|http://security.debian.org:80/debian-security/*) ;;
+  http://deb.debian.org/debian-security|http://deb.debian.org/debian-security/*|http://deb.debian.org:80/debian-security|http://deb.debian.org:80/debian-security/*) ;;
+  http://archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu/*|http://archive.ubuntu.com:80/ubuntu|http://archive.ubuntu.com:80/ubuntu/*) ;;
+  http://security.ubuntu.com/ubuntu|http://security.ubuntu.com/ubuntu/*|http://security.ubuntu.com:80/ubuntu|http://security.ubuntu.com:80/ubuntu/*) ;;
+  *) echo DIRECT; exit 0 ;;
+esac
+if command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && timeout 2 bash -c "</dev/tcp/$H/80" 2>/dev/null; then
   echo "http://$H"
 else
   echo DIRECT
@@ -197,8 +240,10 @@ fi
 EOF
 chmod +x /usr/local/bin/apt-proxy-detect
 
-echo 'Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";' \
-  > /etc/apt/apt.conf.d/01proxy
+cat > /etc/apt/apt.conf.d/01proxy <<'EOF'
+Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";
+Acquire::https::Proxy "DIRECT";
+EOF
 
 cat > /etc/apt/apt.conf.d/80retries <<'EOF'
 Acquire::http::Timeout "30";
@@ -470,8 +515,8 @@ isolation in the normal case without permanent Pending during node shortage.
 |-------|-----------|----------------|---------|--------------|------------------|
 | pip | [proxpi](https://github.com/EpicWink/proxpi) | 5000 | `pip` | 80 | `https://pypi.org/simple/` |
 | npm | [verdaccio](https://verdaccio.org/) | 4873 | `npm` | 80 | `https://registry.npmjs.org/` |
-| apt + yum | [apt-cacher-ng](https://www.unix-ag.uni-kl.de/~bloch/acng/) (self-built 3.7.5 image) | 3142 | `apt-yum` | 80 | `http://mirrors.edge.kernel.org` |
-| apk | Same container as apt/yum | 3142 | `apk` | 80 | `http://dl-cdn.alpinelinux.org/alpine` |
+| apt + yum | [apt-cacher-ng](https://www.unix-ag.uni-kl.de/~bloch/acng/) (self-built 3.7.5 image) | 3142 | `apt-yum` | 80 | `https://mirrors.edge.kernel.org` |
+| apk | Same container as apt/yum | 3142 | `apk` | 80 | `https://dl-cdn.alpinelinux.org/alpine` |
 | git | Self-built git-cache (`git clone --mirror` + `git-http-backend`) | 8080 | `git` | 80 | Any valid host (first URL segment) |
 | Maven | [Reposilite](https://reposilite.com/) 3.6+ | 8081 | `maven` | 80 | `https://repo.maven.apache.org/maven2/` |
 | registry | Docker Distribution pull-through cache | 5000 | `registry-<name>` | 80 | Configured in the `registries` section |
@@ -574,6 +619,7 @@ helm upgrade --install package-mirror ./chart \
   --namespace package-mirror \
   --create-namespace \
   --values ./chart/values-quickstart.yaml \
+  --values ./chart/values-separate-workers.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
   --set packageMirror.namespaceOverride=package-mirror
@@ -675,6 +721,7 @@ helm upgrade --install package-mirror ./chart \
   --namespace package-mirror \
   --create-namespace \
   --values ./chart/values-quickstart.yaml \
+  --values ./chart/values-separate-workers.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
   --set packageMirror.persistence.enabled=true \
@@ -689,6 +736,7 @@ helm upgrade --install package-mirror ./chart \
   --namespace package-mirror \
   --create-namespace \
   --values ./chart/values-quickstart.yaml \
+  --values ./chart/values-separate-workers.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
   --set packageMirror.persistence.enabled=true \
@@ -718,6 +766,7 @@ helm upgrade --install package-mirror ./chart \
   --namespace package-mirror \
   --create-namespace \
   --values ./chart/values-quickstart.yaml \
+  --values ./chart/values-separate-workers.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
   --set packageMirror.registry.persistence.enabled=true \
@@ -815,9 +864,13 @@ All on port 80.
 
 - pip upstream: `--set packageMirror.pip.env.indexUrl=https://pypi.org/simple/`
 - npm upstream: `--set packageMirror.npm.env.upstreamUrl=https://registry.npmjs.org/`
-- apt upstream: `--set packageMirror.aptYum.env.aptMirror=http://mirrors.edge.kernel.org`
-- yum upstream: `--set packageMirror.aptYum.env.centosMirror=...` / `--set packageMirror.aptYum.env.epelMirror=...`
-- apk upstream: `--set packageMirror.aptYum.env.alpineMirror=http://dl-cdn.alpinelinux.org/alpine`
+- apt upstream: `--set packageMirror.aptYum.env.aptMirror=https://mirrors.edge.kernel.org` (also review `--set packageMirror.aptYum.env.debianSecurityMirror=https://deb.debian.org/debian-security` when pointing `aptMirror` at a regional or private mirror)
+- yum upstream: `--set packageMirror.aptYum.env.centosMirror=...` / `--set packageMirror.aptYum.env.epelMirror=...` / `--set packageMirror.aptYum.env.fedoraMirror=...`
+- apk upstream: `--set packageMirror.aptYum.env.alpineMirror=https://dl-cdn.alpinelinux.org/alpine`
+- apt/yum/apk extra routes & aliases: `packageMirror.aptYum.extraRoutes` (add e.g. `ubuntu-ports`, Rocky, AlmaLinux, CentOS Stream, or private repos) and `packageMirror.aptYum.extraAliases` (map legacy domestic/corporate mirrors such as `mirrors.aliyun.com/ubuntu` onto existing routes so existing base images hit cache instead of `403`)
+- apt/yum/apk upstream redirects: `--set packageMirror.aptYum.env.redirMax=0` (default `0` disables server-side redirect following; raise only for trusted internal CDN/OSS mirrors)
+- apt/yum/apk custom CA bundle: `--set packageMirror.aptYum.caCertificatesConfigMap=<configmap-with-crt-files>` (or `packageMirror.aptYum.extraVolumes` / `extraVolumeMounts`)
+- apt/yum/apk NetworkPolicy: `packageMirror.aptYum.networkPolicy.enabled=true` (default; set `false` as a zero-restart emergency escape hatch), `packageMirror.aptYum.networkPolicy.allowNoClients=false`, `packageMirror.aptYum.trustedSetupClients`
 - git refresh TTL: `--set packageMirror.git.env.cacheTtlSeconds=300`
 - git max active requests per pod: `--set packageMirror.git.env.maxActiveRequests=8`
 - git busy-wait timeout: `--set packageMirror.git.env.busyTimeoutSeconds=30`
@@ -847,17 +900,24 @@ into ConfigMaps and mounted read-only.
   `sessionAffinity: ClientIP` keeps a client on one replica to avoid
   cross-replica cache inconsistency.
 - pip/proxpi runs a single gunicorn worker with 8 threads. Slow upstream reads can saturate the threads and briefly time out `/health`. Liveness tolerates about five minutes of consecutive failures, and readiness stays sensitive. Scale threads within the worker because proxpi keeps its index and file bookkeeping in-process.
-- apt/yum content is only cached when the upstream is HTTP; HTTPS is tunnelled
-  via CONNECT and passes through uncached. Default remap upstreams are all
-  HTTP.
+- apt/yum/apk clients use plain HTTP to `apt-yum` / `apk`, while `apt-cacher-ng 3.7.5` fetches from managed HTTP or HTTPS `Remap-*` upstreams (verifying TLS certificates and DNS names via `/etc/ssl/certs`) and caches the downloaded packages. Client HTTPS `CONNECT` tunnels (`PassThroughPattern: ^$`) and unmapped domains (`ForceManaged: 1`) are rejected with `403`.
 - apt clients should use **proxy mode** (real sources + proxy config). Combining
-  rewritten sources with a proxy produces self-referential requests, visible in
-  acng logs as `apt-yum.../debian/... [HTTP error, code: 500]` and client-side
-  as `500 Domain Not Found` / `TooManyRequests` / `Remote end closed
-  connection`.
-- The chart disables caching of self-referential requests via
-  `DontCacheRequested` as a server-side backstop; clients must still use proxy
-  mode.
+  rewritten sources with a proxy produces self-referential requests, which are
+  rejected with `403` under `ForceManaged: 1` (and previously caused `500`).
+- Management actions on `/acng-report.html` (`?doExpire`, `?doImport`,
+  `?doDelete`, `?doCount`, etc.) are locked behind a per-Pod random `AdminAuth`
+  token generated at container startup (returning `401`), while plain
+  `GET /acng-report.html` continues to return `200` for kubelet probes and the
+  metrics exporter.
+- Managed cache files live under `/var/cache/apt-cacher-ng/managed` on per-Pod
+  `emptyDir` volumes and under a route-hashed subdirectory
+  `/var/cache/apt-cacher-ng/managed-<sha256>` when
+  `packageMirror.persistence.enabled=true` (avoiding cross-generation startup
+  deletion races on shared PVCs while isolating revoked routes or changed
+  origins immediately). Legacy unmanaged host-keyed cache directories at
+  `/var/cache/apt-cacher-ng/<host>` are unreachable (`403`) and reclaimed by
+  `cache-gc.py` while active `managed` / `managed-<sha256>` roots are protected
+  in code even when upgrading with legacy values.
 - The chart also disables caching of index metadata (`InRelease` / `Release` /
   `Release.gpg` / `dists/*/(Packages|Sources|Contents|Translation-*)` /
   `repodata/*` / `APKINDEX.tar.gz`) to avoid stale-metadata races that surface
@@ -888,18 +948,41 @@ into ConfigMaps and mounted read-only.
   backend; expect a brief window where it is unavailable while Reposilite
   reinitializes.
 
-## Docker regression test
+## Smooth migration & hardening notes
 
-Run `python3 chart/test-package-mirror-remap.py` from the repository root with
-Docker and Python 3.12+. Helm is used locally when available, otherwise a public
-Helm container renders the chart. The test builds apt-cacher-ng from this
-checkout, starts a local changing HTTP upstream that rejects duplicate Host
-headers, checks metadata freshness and
-`.deb` / `.apk` cache reuse, then removes its containers, network and image tag.
-Initial image builds/downloads require public network access; no Kubernetes
-cluster, cloud registry credentials or external test harness is required.
+- **No image rebuild required**: the single `apt-yum` container runs directly on
+  the existing published `ghcr.io/inclusionai/buildkit-service/apt-cacher-ng:latest`
+  (or any private `3.7.5` tag) by projecting `/etc/package-mirror/acng/managed.conf`
+  read-only and starting `/usr/sbin/apt-cacher-ng -c /etc/package-mirror/acng`
+  directly. Optional `packageMirror.aptYum.image.digest` pins exact manifest bytes.
+- **Preserving existing base images**: if older Dockerfiles point at domestic or
+  corporate mirrors (e.g. `mirrors.aliyun.com/ubuntu`), attach them under
+  `packageMirror.aptYum.extraAliases` before enforcing client proxy updates so
+  those requests hit the managed cache instead of `403`. Use
+  `packageMirror.aptYum.extraRoutes` for additional distributions (`ubuntu-ports`,
+  Rocky, AlmaLinux, CentOS Stream) or internal repositories.
+- **Overriding `aptMirror`**: `debianSecurityMirror` defaults to
+  `https://deb.debian.org/debian-security` independently of `aptMirror`. If you
+  override `aptMirror` for an air-gapped or regional mirror, set
+  `debianSecurityMirror` to the matching security mirror as well.
+- **Split-release NetworkPolicy & escape hatch**: mirror-only installs
+  (`buildkit.enabled=false`) must pass `-f ./chart/values-separate-workers.yaml`
+  (adjusted to your worker release namespace and Pod labels) or set
+  `packageMirror.aptYum.trustedSetupClients`. During an unexpected CNI SNAT
+  incident, `--set packageMirror.aptYum.networkPolicy.enabled=false` immediately
+  removes `package-mirror-apt-ingress` (and restores `podSelector: {}` on
+  `package-mirror-ingress` when `packageMirror.networkPolicy.enabled=true`) with
+  zero Pod restarts.
 
-To run the same checks against an older chart, use `--chart-dir PATH`. For a
-negative-control comparison that also runs the current chart, use
-`--baseline-ref REF`; it requires the old chart to reproduce both metadata
-failures before checking the current chart.
+## Isolated package mirror regression
+
+With Helm and the repository Python dependencies, run
+`uv run --locked python chart/test-package-mirror-remap.py --render-only` for
+offline Helm rendering, `cache-gc.py`, NetworkPolicy, route validation, and
+`apt-proxy-detect` verification. With Docker available, run
+`uv run --locked python chart/test-package-mirror-remap.py` (optionally with
+`--helper-image REPO:TAG --client-image REF`) to run the full single-container
+`apt-cacher-ng` loopback regression suite covering all seven routes, HTTP
+aliases, RPM caret spellings, Keep-Alive/Range/If-Modified-Since, HTTPS CA/SNI
+verification, CONNECT/unmapped/legacy-cache/traversal/redirect rejections, and
+`AdminAuth` lock-down on `/acng-report.html`.

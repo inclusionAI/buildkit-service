@@ -1,0 +1,9 @@
+# Apply to the mirror release deployed alongside the buildkit-service release.
+packageMirror:
+  aptYum:
+    trustedSetupClients:
+      - namespace: buildkit-service
+        podLabels:
+          app.kubernetes.io/instance: buildkit-service
+          app.kubernetes.io/name: buildkit-service
+          app.kubernetes.io/component: buildkitd

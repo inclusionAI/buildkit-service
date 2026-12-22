@@ -7,17 +7,6 @@ metadata:
   labels:
     {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
 data:
-  # apt-cacher-ng's built-in Remap-debrep/Remap-uburep rules read these backend
-  # files. Override them so Debian/Ubuntu traffic always goes to the configured
-  # domestic mirror instead of the package's large built-in mirror list, whose
-  # randomly selected upstreams can return 400 for InRelease under proxy/remap
-  # traffic. Ubuntu security uses a distinct security.ubuntu.com/ubuntu prefix
-  # in proxy-mode apt requests, so map that host prefix explicitly below.
-  backends_debian: |
-    {{ .Values.packageMirror.aptYum.env.aptMirror }}/debian/
-  backends_ubuntu: |
-    {{ .Values.packageMirror.aptYum.env.aptMirror }}/ubuntu/
-
   # verdaccio configuration: a transparent npm proxy that caches the upstream
   # registry. Anonymous read access is allowed; publishing is disabled.
   verdaccio-config.yaml: |
@@ -57,40 +46,42 @@ data:
     listen:
       - 0.0.0.0:{{ .Values.packageMirror.npm.port }}
 
-  # Supplemental apt-cacher-ng configuration. apt-cacher-ng serves both apt and
-  # yum/dnf clients on the same port. It is used as a forward HTTP proxy; the
-  # remap rules below default the well-known distro paths to the domestic
-  # mirrors, and PassThroughPattern allows HTTPS CONNECT tunnelling.
+  # Standalone managed apt-cacher-ng configuration (mounted as
+  # /etc/package-mirror/acng/managed.conf; /etc/apt-cacher-ng/acng.conf is not
+  # loaded). Restricts apt/yum/apk caching to explicit Remap-* routes, disables
+  # CONNECT tunnelling, blocks unmapped domains (ForceManaged: 1), isolates
+  # managed cache files under /var/cache/apt-cacher-ng/managed, and locks the
+  # acng-report.html management actions behind AdminAuth (overridden at container
+  # startup with a per-Pod random token).
   acng-package-mirror.conf: |
-    CacheDir: /var/cache/apt-cacher-ng
+    BindAddress: 0.0.0.0
+    Port: {{ int .Values.packageMirror.aptYum.port }}
+    ReportPage: acng-report.html
+    SupportDir: /usr/lib/apt-cacher-ng
+    CacheDir: {{ include "buildkit-service.aptCacheDir" . }}
     # Write access logs into the shared cache volume so the metrics sidecar can
-    # compute real hit/miss counters from them (the acng report page needs a
-    # POST to materialize its stats table and is not machine-friendly). The
-    # cache root always exists, so no image/entrypoint change is required.
+    # compute real hit/miss counters from them.
     LogDir: /var/cache/apt-cacher-ng
     ExThreshold: {{ int .Values.packageMirror.aptYum.env.expThreshold }}
     MaxConThreads: {{ int .Values.packageMirror.aptYum.env.maxConThreads }}
     MaxStandbyConThreads: {{ int .Values.packageMirror.aptYum.env.maxStandbyConThreads }}
-    PassThroughPattern: .*
-    # Guard against misconfigured clients that set both:
-    #   sources.list -> http://apt-yum.../ubuntu (remap mode)
-    #   Acquire::http::Proxy -> http://apt-yum... (proxy mode)
-    # Such proxy-to-self requests can create partial/corrupt cache entries under
-    # apt-yum.package-mirror.svc.cluster.local/. Serve them if they happen, but
-    # never store them in cache.
+    PassThroughPattern: ^$
+    ForceManaged: 1
+    RedirMax: {{ include "buildkit-service.aptRedirMax" . }}
+    ForwardBtsSoap: 0
+    AdminAuth: disabled
     # Keep volatile repository metadata out of the shared cache. High-concurrency
     # apt update and yum makecache can otherwise race on volatile repository
     # metadata such as dists/*/Packages.xz and repodata/*.sqlite.bz2, causing
     # truncated transfers while package payload files remain safe to cache.
-    DontCacheRequested: {{ .Values.packageMirror.aptYum.serviceName }}(\.{{ include "buildkit-service.packageMirror.namespace" . }}(\.svc(\.cluster\.local)?)?)?/
     # Exclude metadata after remapping. In acng 3.7.5, request-side bypass
     # can forward the client Host alongside the remapped upstream Host.
     DontCacheResolved: .*InRelease$ .*Release$ .*Release\.gpg$ .*dists/.*/(Packages|Sources|Contents|Translation-[^/]*)(\.(gz|xz|bz2|lzma|zst))?$ .*repodata/.* .*APKINDEX\.tar\.gz$
-    Remap-ubusec: security.ubuntu.com/ubuntu ; {{ .Values.packageMirror.aptYum.env.aptMirror }}/ubuntu
-    Remap-centos: /centos ; {{ .Values.packageMirror.aptYum.env.centosMirror }}
-    Remap-epel: /epel ; {{ .Values.packageMirror.aptYum.env.epelMirror }}
-    Remap-fedora: /fedora ; {{ .Values.packageMirror.aptYum.env.fedoraMirror }}
-    Remap-alpine: /alpine ; {{ .Values.packageMirror.aptYum.env.alpineMirror }}
+    {{- $routes := include "buildkit-service.aptRoutes" . | fromYaml }}
+    {{- range $name := (keys $routes | sortAlpha) }}
+    {{- $repo := index $routes $name }}
+    Remap-{{ $name }}: http://{{ $name }}/{{ range $repo.aliases }} http://{{ . }}/{{ end }} ; {{ $repo.origin }}/
+    {{- end }}
     # apt-cacher-ng is deb/rpm-centric by default; extend its file patterns so
     # Alpine apk indexes (volatile) and packages (cacheable) are handled too.
     VfilePatternEx: (^|.*/)APKINDEX\.tar\.gz$
@@ -350,10 +341,15 @@ data:
       return total, files
 
 
-    def remove_empty_dirs(path):
+    PROTECTED_ROOT_DIRS_RE = re.compile(r"^(managed|managed-[0-9a-f]{64})$")
+
+
+    def remove_empty_dirs(path, label=None):
       for root, dirs, _names in os.walk(path, topdown=False):
         for name in dirs:
           full = os.path.join(root, name)
+          if root == path and label in (None, "apt-yum") and PROTECTED_ROOT_DIRS_RE.match(name):
+            continue
           if should_skip(full):
             continue
           try:
@@ -383,7 +379,7 @@ data:
           continue
         freed += size
         removed += 1
-      remove_empty_dirs(path)
+      remove_empty_dirs(path, label=label)
       log("cache-gc %s: usage=%d high=%d target=%d removed=%d freed=%d" % (
         label, total, max_bytes, target, removed, freed))
 

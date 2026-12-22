@@ -1,4 +1,5 @@
 {{- if .Values.packageMirror.enabled }}
+{{- if hasKey (.Values.packageMirror.podLabels | default dict) "buildkit-service/managed-apt" }}{{ fail "reserved package mirror Pod label buildkit-service/managed-apt" }}{{ end -}}
 {{- $cacheSize := toString .Values.packageMirror.pip.env.cacheSize -}}
 {{- $topologySpread := .Values.packageMirror.topologySpread | default dict -}}
 {{- $podAnnotations := mergeOverwrite (deepCopy (.Values.packageMirror.podAnnotations | default dict)) (.Values.packageMirror.deployment.podAnnotations | default dict) -}}
@@ -31,6 +32,7 @@ spec:
   template:
     metadata:
       labels:
+        buildkit-service/managed-apt: "true"
         {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 8 }}
         {{- with .Values.packageMirror.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -209,10 +211,32 @@ spec:
               subPath: verdaccio-config.yaml
         # ------------------------------------------------------------- apt+yum
         - name: apt-yum
-          image: {{ printf "%s:%s" .Values.packageMirror.aptYum.image.repository .Values.packageMirror.aptYum.image.tag }}
+          image: {{ include "buildkit-service.aptImage" . }}
           imagePullPolicy: {{ .Values.packageMirror.aptYum.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.packageMirror.securityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              ulimit -n "${ACNG_NOFILE_LIMIT:-1024}"
+              test -s /etc/package-mirror/acng/managed.conf
+              {{- if .Values.packageMirror.aptYum.caCertificatesConfigMap }}
+              update-ca-certificates >/dev/null
+              {{- end }}
+              mkdir -p {{ include "buildkit-service.aptCacheDir" . }}
+              RAW_AUTH=$(od -An -tx1 -N 24 /dev/urandom)
+              HEX_AUTH=$(printf '%s' "$RAW_AUTH" | tr -d ' \t\r\n')
+              case "$HEX_AUTH" in
+                *[!0-9a-f]*) echo "invalid AdminAuth token" >&2; exit 1 ;;
+              esac
+              [ "${#HEX_AUTH}" -eq 48 ] || { echo "invalid AdminAuth token length" >&2; exit 1; }
+              ADMIN_AUTH="locked:$HEX_AUTH"
+              exec /usr/sbin/apt-cacher-ng -c /etc/package-mirror/acng ForeGround=1 \
+                BindAddress=0.0.0.0 Port={{ int .Values.packageMirror.aptYum.port }} \
+                'PassThroughPattern=^$' ForceManaged=1 \
+                RedirMax={{ include "buildkit-service.aptRedirMax" . }} \
+                ForwardBtsSoap=0 "AdminAuth=$ADMIN_AUTH"
           env:
             - name: ACNG_NOFILE_LIMIT
               value: {{ .Values.packageMirror.aptYum.env.nofileLimit | quote }}
@@ -260,15 +284,17 @@ spec:
             - name: {{ include "buildkit-service.packageMirror.aptYumCacheVolumeName" . }}
               mountPath: /var/cache/apt-cacher-ng
             {{- end }}
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/zz-package-mirror.conf
-              subPath: acng-package-mirror.conf
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/backends_debian
-              subPath: backends_debian
-            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
-              mountPath: /etc/apt-cacher-ng/backends_ubuntu
-              subPath: backends_ubuntu
+            - name: managed-acng
+              mountPath: /etc/package-mirror/acng
+              readOnly: true
+            {{- if .Values.packageMirror.aptYum.caCertificatesConfigMap }}
+            - name: apt-custom-ca
+              mountPath: /usr/local/share/ca-certificates/custom
+              readOnly: true
+            {{- end }}
+            {{- with .Values.packageMirror.aptYum.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
         # ----------------------------------------------------------------- git
         {{- if not .Values.packageMirror.git.standalone }}
         {{- include "buildkit-service.packageMirror.gitContainer" . | nindent 8 }}
@@ -418,6 +444,20 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        - name: managed-acng
+          configMap:
+            name: {{ include "buildkit-service.packageMirror.fullname" . }}
+            items:
+              - key: acng-package-mirror.conf
+                path: managed.conf
+        {{- if .Values.packageMirror.aptYum.caCertificatesConfigMap }}
+        - name: apt-custom-ca
+          configMap:
+            name: {{ .Values.packageMirror.aptYum.caCertificatesConfigMap | quote }}
+        {{- end }}
+        {{- with .Values.packageMirror.aptYum.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
           configMap:
             name: {{ include "buildkit-service.packageMirror.fullname" . }}
