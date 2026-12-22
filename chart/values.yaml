@@ -17,6 +17,7 @@ imagePullSecrets:
 # package mirror from this chart, e.g.:
 #   helm upgrade --install package-mirror ./chart \
 #     --namespace package-mirror --create-namespace \
+#     --values ./chart/values-separate-workers.yaml \
 #     --set buildkit.enabled=false
 # packageMirror.enabled (default true) independently gates the package mirror.
 buildkit:
@@ -768,7 +769,9 @@ packageMirror:
       failureThreshold: 30
       successThreshold: 1
   
-  # apt + yum + apk cache, all served by a single apt-cacher-ng instance on one port.
+  # apt + yum + apk cache, served by a single managed apt-cacher-ng container
+  # on one port (no CONNECT pass-through, ForceManaged=1, static managed cache
+  # subdir, and AdminAuth-locked control endpoints).
   aptYum:
     serviceName: apt-yum
     image:
@@ -778,7 +781,26 @@ packageMirror:
       # Built from chart/images/apt-cacher-ng/Dockerfile.
       repository: ghcr.io/inclusionai/buildkit-service/apt-cacher-ng
       tag: latest
+      # Optional immutable registry manifest digest (sha256:...) taking precedence over tag.
+      digest: ""
       pullPolicy: Always
+    networkPolicy:
+      # Default-on NetworkPolicy restricting the APT/YUM/APK port to release
+      # buildkitd Pods and trustedSetupClients. Set false as an emergency
+      # escape hatch (for example on CNI SNAT issues) without restarting Pods.
+      enabled: true
+      # Mirror-only installs (buildkit.enabled=false) with no trustedSetupClients
+      # fail rendering unless allowNoClients is explicitly set true.
+      allowNoClients: false
+    # Add setup Pods only in namespaces with admission-controlled workload labels.
+    trustedSetupClients: []
+    # - namespace: package-preparation
+    #   podLabels: {app: package-installer}
+    # Optional ConfigMap containing custom *.crt files mounted into
+    # /usr/local/share/ca-certificates/custom and loaded via update-ca-certificates.
+    caCertificatesConfigMap: ""
+    extraVolumes: []
+    extraVolumeMounts: []
     portName: apt
     port: 3142
     protocol: TCP
@@ -793,16 +815,22 @@ packageMirror:
         ephemeral-storage: 160Gi
     env:
       # Debian/Ubuntu upstream mirror used as the default remap target for apt.
-      # Must serve /debian and /ubuntu paths on one host. Use HTTP upstreams so
-      # apt-cacher-ng actually caches the packages (HTTPS is tunnelled via
-      # CONNECT and passes through uncached).
-      aptMirror: http://mirrors.edge.kernel.org
+      # Must serve /debian and /ubuntu paths on one host. When overriding
+      # aptMirror for a regional/private mirror, review debianSecurityMirror too.
+      aptMirror: https://mirrors.edge.kernel.org
+      debianSecurityMirror: https://deb.debian.org/debian-security
       # CentOS/EPEL/Fedora upstream mirrors used as the default remap targets for yum/dnf.
-      centosMirror: http://mirrors.edge.kernel.org/centos
-      epelMirror: http://mirrors.edge.kernel.org/fedora-epel
-      fedoraMirror: http://mirrors.edge.kernel.org/fedora
+      # Note: upstream CentOS 7/8 is EOL on many mirrors; override centosMirror
+      # (or add CentOS Stream / Rocky / AlmaLinux via extraRoutes) as needed.
+      centosMirror: https://mirrors.edge.kernel.org/centos
+      epelMirror: https://mirrors.edge.kernel.org/fedora-epel
+      fedoraMirror: https://mirrors.edge.kernel.org/fedora
       # Alpine upstream mirror used as the remap target for apk.
-      alpineMirror: http://dl-cdn.alpinelinux.org/alpine
+      alpineMirror: https://dl-cdn.alpinelinux.org/alpine
+      # Maximum upstream HTTP redirects apt-cacher-ng may follow (0 disables
+      # server-side redirect following to prevent SSRF/egress bypass; raise only
+      # for trusted internal CDN/OSS mirrors that require redirects).
+      redirMax: 0
       # apt-cacher-ng cache expiration in days.
       expThreshold: 30
       # apt-cacher-ng uses select(2) internally and can abort with
@@ -816,6 +844,27 @@ packageMirror:
       # Keep nofile at or below FD_SETSIZE because apt-cacher-ng uses select(2).
       # Raising this above 1024 can make fd_set crashes more likely.
       nofileLimit: 1024
+    # Optional additional managed repositories mapped as Remap-<name>.
+    # Example:
+    # extraRoutes:
+    #   ubuntu-ports:
+    #     origin: https://ports.ubuntu.com/ubuntu-ports
+    #     aliases:
+    #       - ports.ubuntu.com/ubuntu-ports
+    #   rocky:
+    #     origin: https://dl.rockylinux.org/pub/rocky
+    #     aliases:
+    #       - dl.rockylinux.org/pub/rocky
+    extraRoutes: {}
+    # Optional extra HTTP proxy aliases attached to an existing managed route
+    # (for example domestic/corporate mirrors used by legacy base images).
+    # Example:
+    # extraAliases:
+    #   ubuntu:
+    #     - mirrors.aliyun.com/ubuntu
+    #   debian:
+    #     - mirrors.aliyun.com/debian
+    extraAliases: {}
     gc:
       enabled: true
       # apt-cacher-ng has age-based expiry (ExThreshold), but not a hard disk
@@ -1191,7 +1240,7 @@ packageMirror:
       pullPolicy: IfNotPresent
     intervalSeconds: 120
     minAgeSeconds: 300
-    excludeRegex: '(^|/)(htpasswd|apt-cacher\.log)$|(^|/)uploads($|/)'
+    excludeRegex: '(^|/)(htpasswd|apt-cacher\.log)$|(^|/)uploads($|/)|(^|/)(managed|managed-[0-9a-f]{64})$'
     resources:
       requests:
         cpu: "100m"

@@ -320,6 +320,7 @@ helm --kubeconfig "$BUILDCTL_KUBECONFIG" \
   --namespace "$MIRROR_NAMESPACE" \
   --create-namespace \
   --values ./chart/values-quickstart.yaml \
+  --values ./chart/values-separate-workers.yaml \
   --set buildkit.enabled=false \
   --set packageMirror.enabled=true \
   --set-string packageMirror.namespaceOverride="$MIRROR_NAMESPACE"
@@ -335,6 +336,8 @@ helm --kubeconfig "$BUILDCTL_KUBECONFIG" \
   --set buildkitdConfig.usePackageMirrorRegistries=true \
   --set-string buildctlDaemon.auth.token="$TOKEN"
 ```
+
+The [separate worker values](../chart/values-separate-workers.yaml) grant APT/YUM/APK access to Pods in namespace `buildkit-service` with instance and name `buildkit-service` and component `buildkitd`. If you change the worker release name, namespace, or `nameOverride`, adjust the peer to match the worker Deployment's Pod template. A combined release already admits its own workers. A mirror-only release with `packageMirror.aptYum.networkPolicy.enabled=true` and no `trustedSetupClients` fails rendering by default so split releases never silently lose APT/YUM/APK access.
 
 Use the same `registries` list and `packageMirror.namespaceOverride` in both releases. Put custom registry entries in a shared values file and set `mirror.always: true` for each mirror you want the releases to share. This makes both releases select the same mirror even when they use different `image` values.
 

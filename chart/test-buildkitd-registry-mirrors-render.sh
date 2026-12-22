@@ -65,6 +65,7 @@ cmp -s "$tmp_dir/split-build.yaml" "$tmp_dir/split-build-old-values.yaml" \
   || fail "missing switch must preserve generated mirror routes"
 
 helm template package-mirror "$chart_dir" "${quickstart[@]}" "${split_args[@]}" \
+  --values "$chart_dir/values-separate-workers.yaml" \
   --namespace "$mirror_namespace" --set buildkit.enabled=false \
   --set buildkitdConfig.usePackageMirrorRegistries=false > "$tmp_dir/split-mirror.yaml"
 assert_absent 'buildkitd.toml:' "$tmp_dir/split-mirror.yaml"

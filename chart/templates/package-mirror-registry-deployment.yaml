@@ -41,7 +41,12 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/package-mirror-configmap.yaml") $ | sha256sum }}
+        {{- $cm := include (print $.Template.BasePath "/package-mirror-configmap.yaml") $ | fromYaml }}
+        {{- if and $.Values.packageMirror.cacheGc.enabled $.Values.packageMirror.registry.gc.enabled }}
+        checksum/config: {{ printf "%s\n---\n%s" (index $cm.data "dir-size-exporter.py") (index $cm.data "cache-gc.py") | sha256sum }}
+        {{- else }}
+        checksum/config: {{ index $cm.data "dir-size-exporter.py" | sha256sum }}
+        {{- end }}
         {{- with $.Values.packageMirror.registry.configRevision }}
         package-mirror/config-revision: {{ . | quote }}
         {{- end }}
