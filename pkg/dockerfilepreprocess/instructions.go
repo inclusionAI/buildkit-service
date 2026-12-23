@@ -43,16 +43,24 @@ func instructionHeader(lines []string, start int, escape byte) (string, int) {
 	return header.String(), len(lines) - 1
 }
 
-// Dockerfile flags precede JSON exec arguments and are not shell words.
-func jsonCommand(command string) bool {
-	if json.Valid([]byte(command)) {
-		return true
+// CMD uses BuildKit's RUN flag and JSON parsing rules without trying to
+// consume heredoc bodies, which are still in the original source lines.
+func heredocArguments(command string, escape byte) (string, error) {
+	if !strings.Contains(command, "<<") || json.Valid([]byte(command)) {
+		return "", nil
 	}
-	if !strings.HasPrefix(command, "--") || !strings.Contains(command, "[") {
-		return false
+	if !strings.HasPrefix(command, "--") {
+		return command, nil
 	}
-	parsed, err := parser.Parse(strings.NewReader("RUN " + command + "\n"))
-	return err == nil && len(parsed.AST.Children) == 1 && parsed.AST.Children[0].Attributes["json"]
+	parsed, err := parser.Parse(strings.NewReader("# escape=" + string(escape) + "\nCMD " + command + "\n"))
+	if err != nil {
+		return "", err
+	}
+	node := parsed.AST.Children[0]
+	if node.Attributes["json"] || node.Next == nil {
+		return "", nil
+	}
+	return node.Next.Value, nil
 }
 
 // instructionHeredocs inspects shell redirection nodes, rather than searching
@@ -61,9 +69,6 @@ func jsonCommand(command string) bool {
 // the returned partial AST still contains their redirects. Dockerfile body
 // boundaries and missing terminators are validated separately.
 func instructionHeredocs(command string) ([]parser.Heredoc, error) {
-	if !strings.Contains(command, "<<") || jsonCommand(command) {
-		return nil, nil
-	}
 	file, shellErr := syntax.NewParser().Parse(strings.NewReader(command), "")
 	var docs []parser.Heredoc
 	var parseErr error
@@ -90,9 +95,6 @@ func instructionHeredocs(command string) ([]parser.Heredoc, error) {
 // COPY/ADD arguments use Dockerfile word syntax, not shell redirections. For
 // example, a source filename containing << is not a heredoc operator.
 func dockerfileHeredocs(command string) ([]parser.Heredoc, error) {
-	if !strings.Contains(command, "<<") || jsonCommand(command) {
-		return nil, nil
-	}
 	lex := shell.NewLex('\\')
 	lex.RawQuotes, lex.RawEscapes, lex.SkipUnsetEnv = true, true, true
 	words, err := lex.ProcessWords(command, shell.EnvsFromSlice(nil))
@@ -115,17 +117,5 @@ func dockerfileHeredocs(command string) ([]parser.Heredoc, error) {
 // Native RUN <<EOF scripts belong to the selected Dockerfile frontend. Keep
 // them intact, including RUN flags; compatibility rewriting is only for cat.
 func nativeRunHeredoc(command string) bool {
-	lex := shell.NewLex('\\')
-	lex.RawQuotes, lex.RawEscapes, lex.SkipUnsetEnv = true, true, true
-	words, err := lex.ProcessWords(command, shell.EnvsFromSlice(nil))
-	if err != nil {
-		return false
-	}
-	for _, word := range words {
-		if strings.HasPrefix(word, "--") {
-			continue
-		}
-		return strings.HasPrefix(word, "<<") && !strings.HasPrefix(word, "<<<")
-	}
-	return false
+	return strings.HasPrefix(command, "<<") && !strings.HasPrefix(command, "<<<")
 }

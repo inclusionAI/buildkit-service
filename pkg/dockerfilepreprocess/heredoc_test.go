@@ -155,6 +155,7 @@ func TestRejectUnsupportedRunHeredocs(t *testing.T) {
 		"conditional":          "RUN if true; then cat >/f <<EOF",
 		"tee":                  "RUN tee /f <<EOF",
 		"flags":                "RUN --mount=type=cache,target=/tmp cat >/f <<EOF",
+		"flags and chain":      "RUN --network=none --mount=type=cache,target=/tmp if true; then cat > /f <<EOF",
 		"variable target":      "RUN cat > $FILE <<EOF",
 		"expanded target":      "RUN cat > ~/f <<EOF",
 		"command suffix":       "RUN cat > /f <<EOF && chmod 755 /f",
@@ -176,6 +177,9 @@ func TestRejectUnsupportedRunHeredocs(t *testing.T) {
 func TestHeredocPassThroughBoundaries(t *testing.T) {
 	for name, input := range map[string]string{
 		"quoted operator":      "FROM alpine\nRUN echo '<<EOF' \"<<OTHER\"\n",
+		"flag and conditional": "FROM alpine\nRUN --mount=type=cache,target=/cache if true; then echo '<<'; fi\n",
+		"multiple flags":       "FROM alpine\nRUN --mount=type=cache,target=\"/cache dir\"\t--network=none  if true; then echo '<<'; fi\n",
+		"escaped flag":         "# escape=`\r\nFROM alpine\r\nRUN --mount=type=cache,target=/cache` dir `\r\n  if true; then echo '<<'; fi\r\n",
 		"escaped operator":     "FROM alpine\nRUN echo \\<\\<EOF\n",
 		"comment":              "FROM alpine\nRUN echo hi # <<EOF\n",
 		"here string":          "FROM alpine\nRUN cat <<<hello\n",
@@ -185,6 +189,7 @@ func TestHeredocPassThroughBoundaries(t *testing.T) {
 		"json with flags":      "FROM alpine\nRUN --mount=type=cache,target=/tmp [\"echo\", \"` <<EOF\"]\nCOPY --chown=1000 [\"` <<EOF\", \"/file\"]\n",
 		"native run":           "FROM alpine\nRUN <<'EOF'\nRUN cat > /f <<INNER\nEOF\n",
 		"native run flags":     "FROM alpine\nRUN --mount=type=cache,target=/tmp <<'EOF'\necho hello\nEOF\n",
+		"native flags body":    "FROM alpine\nRUN --network=none --mount=type=cache,target=/tmp <<'EOF'\nRUN cat >> /f <<INNER\nEOF\n",
 		"onbuild copy":         "FROM alpine\nONBUILD COPY <<EOF /f\nRUN cat >> /f <<INNER\nEOF\n",
 		"copy filename":        "FROM alpine\nCOPY foo<<bar /file\nCOPY [\"<<EOF\", \"/file\"]\n",
 		"copy body":            "FROM alpine\nCOPY <<'EOF' /script\nRUN true && cat >/f <<INNER\nEOF\n",

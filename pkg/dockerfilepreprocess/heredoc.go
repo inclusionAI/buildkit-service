@@ -78,6 +78,14 @@ func TransformLegacyHeredocs(raw []byte) ([]byte, bool, error) {
 		if ok && (onbuild || strings.ContainsAny(spec.target, "$`\\\"'~*?[]{};&|<>()")) {
 			ok = false // COPY cannot preserve shell expansion or command syntax in the target.
 		}
+		command, err = heredocArguments(command, escape)
+		if err != nil {
+			return nil, false, fmt.Errorf("Dockerfile line %d: %w", start+1, err)
+		}
+		if command == "" {
+			out = append(out, lines[start:idx+1]...)
+			continue
+		}
 		var docs []parser.Heredoc
 		if instruction == "RUN" {
 			docs, err = instructionHeredocs(command)

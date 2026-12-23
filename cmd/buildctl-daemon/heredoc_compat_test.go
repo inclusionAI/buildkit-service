@@ -16,6 +16,30 @@ import (
 	"buildctl-batch/internal/durable"
 )
 
+func TestRunFlagsBeforeConditionalAreNotHeredocs(t *testing.T) {
+	const target = "registry.example.com/team/test:v1"
+	const source = "FROM alpine\nRUN --mount=type=cache,target=/cache if true; then echo '<<'; fi\n"
+	files := map[string]string{"Dockerfile": source}
+	t.Run("standalone", func(t *testing.T) {
+		runner := &fakeRunner{}
+		server := newTestServer(t, "", runner)
+		body, contentType := multipartZipRequest(t, map[string]string{"image": target}, files)
+		req := httptest.NewRequest(http.MethodPost, "/v1/builds?sync=true", body)
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		server.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || len(runner.dockerfiles) != 1 || runner.dockerfiles[0] != source {
+			t.Fatalf("expected unchanged Dockerfile, got %d: %s, files=%q", rec.Code, rec.Body.String(), runner.dockerfiles)
+		}
+	})
+	t.Run("durable", func(t *testing.T) {
+		data := compat.ZipBytes(files)
+		if _, err := inspectDurableArchive(bytes.NewReader(data), int64(len(data)), target, 1<<20); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestCreateBuildRejectsChainedHeredocBeforeScheduling(t *testing.T) {
 	runner := &fakeRunner{}
 	server := newTestServer(t, "", runner)
