@@ -169,11 +169,16 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 			}
 			return x.store.SkipConversionPublication(ctx, p)
 		}
+		if err == nil {
+			// HEAD saw a different manifest. A contradictory GET must not
+			// authorize replacing it. Leave the publication for reconciliation.
+			return false, errPublicationConflict
+		}
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var armed bool
-	err = x.publication.promoteManifest(writeCtx, src, dst, expected, func(requestCtx context.Context) (bool, error) {
+	err = x.publication.promoteManifest(writeCtx, src, dst, expected, p.Conversion, func(requestCtx context.Context) (bool, error) {
 		var armErr error
 		armed, armErr = x.store.AdvancePublication(requestCtx, p, false)
 		return armed, armErr

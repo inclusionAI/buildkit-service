@@ -236,3 +236,119 @@ func TestPublicationAnyRepository(t *testing.T) {
 		}
 	}
 }
+
+type conversionPublicationStore struct {
+	directPublicationTestStore
+	arms, skips int
+}
+
+func (s *conversionPublicationStore) AdvancePublication(ctx context.Context, p durable.Publication, verified bool) (bool, error) {
+	if !verified {
+		s.arms++
+	}
+	return s.directPublicationTestStore.AdvancePublication(ctx, p, verified)
+}
+
+func (s *conversionPublicationStore) SkipConversionPublication(_ context.Context, p durable.Publication) (bool, error) {
+	s.skips++
+	return p.Phase == "selected", nil
+}
+
+// Both the initial lookup and the containerd pusher's later HEAD can observe a
+// conflicting tag. Neither observation may be overridden by a stale 404.
+func TestConversionPublicationChecksBeforePUT(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		heads, gets []string
+		sending     bool
+		puts, skips int
+		done        bool
+	}{
+		{name: "initial HEAD conflicts with GET", heads: []string{"other", "missing"}, gets: []string{"missing"}},
+		{name: "tag appeared at pusher HEAD", heads: []string{"missing", "other"}, gets: []string{"missing"}},
+		{name: "retry sees new owner", heads: []string{"missing", "other"}, gets: []string{"missing"}, sending: true},
+		{name: "tag appeared before PUT", heads: []string{"missing"}, gets: []string{"missing", "other"}},
+		{name: "last GET ambiguous", heads: []string{"missing"}, gets: []string{"missing", "ambiguous"}},
+		{name: "existing tag", heads: []string{"other"}, gets: []string{"other"}, skips: 1, done: true},
+		{name: "previous PUT may be outstanding", heads: []string{"other"}, gets: []string{"other"}, sending: true},
+		{name: "matching receipt", heads: []string{"same"}, gets: []string{"same"}, done: true},
+		{name: "matching at pusher HEAD", heads: []string{"missing", "same"}, gets: []string{"missing", "same"}, done: true},
+		{name: "new tag", heads: []string{"missing"}, gets: []string{"missing"}, puts: 1, done: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = "app_nydus_v3"
+			manifest := conversionTestManifest("{}")
+			want := digest.FromString(manifest).String()
+			var mu sync.Mutex
+			puts := 0
+			next := func(sequence *[]string) string {
+				v := (*sequence)[0]
+				if len(*sequence) > 1 {
+					*sequence = (*sequence)[1:]
+				}
+				return v
+			}
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Path == "/v2/" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				data := manifest
+				if path.Base(r.URL.Path) == target {
+					if r.Method == http.MethodPut {
+						puts++
+						if r.Header.Get("If-None-Match") != "*" {
+							t.Error("conversion PUT missing If-None-Match")
+						}
+						w.Header().Set("Docker-Content-Digest", want)
+						w.WriteHeader(http.StatusCreated)
+						return
+					}
+					if puts == 0 {
+						var state string
+						if r.Method == http.MethodHead {
+							state = next(&tc.heads)
+						} else {
+							state = next(&tc.gets)
+						}
+						switch state {
+						case "other":
+							data = conversionTestManifest("{ }")
+						case "ambiguous", "missing":
+							w.WriteHeader(http.StatusNotFound)
+							if state == "missing" {
+								io.WriteString(w, conversionUnknownManifest)
+							}
+							return
+						}
+					}
+				}
+				w.Header().Set("Content-Type", v1.MediaTypeImageManifest)
+				w.Header().Set("Docker-Content-Digest", digest.FromString(data).String())
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				if r.Method == http.MethodGet {
+					io.WriteString(w, data)
+				}
+			}))
+			defer reg.Close()
+			host := strings.TrimPrefix(reg.URL, "http://")
+			repo := host + "/team/app"
+			p := durable.Publication{ID: "build", Conversion: true, Stage: "nydus", Phase: "selected", Source: repo + ":durable-nydus", Target: repo + ":" + target, Digest: want}
+			if tc.sending {
+				p.Phase = "sending"
+			}
+			store := &conversionPublicationStore{}
+			store.pending = []durable.Publication{p}
+			store.retryAllowed = tc.sending
+			x := buildExecutor{cfg: config{Executor: executorConfig{repository: repo}}, store: store, publication: newTestRegistryImageChecker(host, time.Second, t.TempDir())}
+			ok, err := x.publishOutput(t.Context(), p)
+			mu.Lock()
+			defer mu.Unlock()
+			if puts != tc.puts || store.arms != tc.puts || store.skips != tc.skips || ok != tc.done || (ok && err != nil) {
+				t.Fatalf("PUTs=%d authorizations=%d skips=%d verified=%t err=%v", puts, store.arms, store.skips, ok, err)
+			}
+		})
+	}
+}
