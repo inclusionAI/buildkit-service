@@ -1,0 +1,48 @@
+cmd/buildctl-daemon/executor_test.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 68
+docs/zh-CN/distributed-daemon.md
+  s_d1fab5f448d2b7::t_594c7b55aafd4d 25,38
+  s_d1fab5f448d2b7::t_90e3ec1c6f3b6e 39
+internal/durable/executor_lease.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 31,216-221,227,384,386
+cmd/buildctl-daemon/main.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 208
+cmd/buildctl-daemon/executor.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 94,542,624,654-656
+docs/distributed-daemon.md
+  s_d1fab5f448d2b7::t_594c7b55aafd4d 25,38
+  s_d1fab5f448d2b7::t_ace63b4110482d 39
+internal/durable/conversion_test.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 220-222
+internal/durable/migrations/021_build_failure_info.sql
+  s_d1fab5f448d2b7::t_f3169626af3a54 1-3
+cmd/buildctl-daemon/durable_http.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 507-508,510-512
+internal/durable/store.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 59-65,88,338,345
+cmd/buildctl-daemon/durable_conversion_test.go
+  s_d1fab5f448d2b7::t_5a5cdf0578938c 5,144-204
+  s_d1fab5f448d2b7::t_3857bf06fc412e 205-206
+internal/durable/migrations.go
+  s_d1fab5f448d2b7::t_f3169626af3a54 72-74,100
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "907e5316aa9d3731a6b58c7b71acee605decb067",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_594c7b55aafd4d": 55,
+    "t_f3169626af3a54": 55
+  }
+}
