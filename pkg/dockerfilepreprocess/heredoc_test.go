@@ -205,6 +205,43 @@ func TestHeredocPassThroughBoundaries(t *testing.T) {
 	}
 }
 
+func TestHeredocExplicitInterpreter(t *testing.T) {
+	const python = "FROM python:3.12-alpine AS base\nSHELL [\"/usr/bin/python3\", \"-c\"]\n"
+	const shift = "RUN print(1<<3)\n"
+	for name, source := range map[string]string{
+		"shift":                      python + shift,
+		"quoted operator with flags": python + "RUN --network=none print(\"<<\")\n",
+		"apostrophe in comment":      python + "RUN print(1<<3) # it's a shift\n",
+		"cat is not a shell command": python + "RUN cat > /file <<EOF\nhello\nEOF\n",
+		"native body":                python + "RUN <<'SCRIPT'\nSHELL [\"bash\", \"-c\"]\nFROM scratch\nRUN cat >> /f <<INNER\nSCRIPT\n" + shift,
+		"named stage":                python + "FROM alpine\nFROM --platform=$BUILDPLATFORM base AS child\nFROM child\n" + shift,
+		"deferred shell":             python + "ONBUILD SHELL [\"bash\", \"-c\"]\n" + shift,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, changed, err := TransformLegacyHeredocs([]byte(source))
+			if err != nil || changed || string(got) != source {
+				t.Fatalf("expected unchanged source; changed=%v err=%v\n%s", changed, err, got)
+			}
+		})
+	}
+	for name, reset := range map[string]string{
+		"unrelated stage": "FROM scratch\n",
+		"explicit bash":   "SHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\n",
+		"env bash":        "SHELL [\"/usr/bin/env\", \"bash\", \"-c\"]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefix := python + shift + reset
+			got, changed, err := TransformLegacyHeredocs([]byte(prefix + "RUN cat > /f <<EOF\nok\nEOF\n"))
+			if err != nil || !changed || string(got) != prefix+"COPY <<EOF /f\nok\nEOF\n" {
+				t.Fatalf("lost shell rewrite; changed=%v err=%v\n%s", changed, err, got)
+			}
+			if _, _, err := TransformLegacyHeredocs([]byte(prefix + "RUN true && cat >/f <<EOF\nok\nEOF\n")); err == nil || !strings.Contains(err.Error(), "line 5:") {
+				t.Fatalf("expected chained cat rejection on line 5, got %v", err)
+			}
+		})
+	}
+}
+
 func TestRewriteContinuedStandaloneAndSkipItsBody(t *testing.T) {
 	input := "FROM alpine\n  run cat > /file \\\n <<'EOF'\nRUN cat >> /other <<INNER\nEOF\nRUN cat >/ignored <<NOPE\n"
 	// Missing space after cat is outside the legacy rewrite contract, but must

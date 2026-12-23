@@ -17,8 +17,16 @@ import (
 )
 
 func TestRunFlagsBeforeConditionalAreNotHeredocs(t *testing.T) {
+	testRunPassThrough(t, "FROM alpine\nRUN --mount=type=cache,target=/cache if true; then echo '<<'; fi\n")
+}
+
+func TestRunShiftWithPythonShell(t *testing.T) {
+	testRunPassThrough(t, "FROM python:3.12-alpine\nSHELL [\"python3\", \"-c\"]\nRUN print(1<<3)\n")
+}
+
+func testRunPassThrough(t *testing.T, source string) {
+	t.Helper()
 	const target = "registry.example.com/team/test:v1"
-	const source = "FROM alpine\nRUN --mount=type=cache,target=/cache if true; then echo '<<'; fi\n"
 	files := map[string]string{"Dockerfile": source}
 	t.Run("standalone", func(t *testing.T) {
 		runner := &fakeRunner{}

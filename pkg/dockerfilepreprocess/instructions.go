@@ -3,12 +3,59 @@ package dockerfilepreprocess
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/moby/buildkit/frontend/dockerfile/parser"
 	"github.com/moby/buildkit/frontend/dockerfile/shell"
 	"mvdan.cc/sh/v3/syntax"
 )
+
+// Only interpret legacy RUN redirects when the stage uses shell syntax.
+// A FROM referencing an earlier stage inherits its SHELL, while an external
+// base image has no locally known override. ONBUILD does not run in this stage.
+type stageInterpreter struct {
+	name   string
+	custom bool
+	stages map[string]bool
+}
+
+func (s *stageInterpreter) observe(instruction, command string) {
+	switch instruction {
+	case "FROM":
+		if s.name != "" {
+			if s.stages == nil {
+				s.stages = make(map[string]bool)
+			}
+			s.stages[s.name] = s.custom
+		}
+		s.name, s.custom = "", false
+		// The base image and optional alias follow any FROM flags.
+		args := strings.Fields(command)
+		if n := len(args); n >= 3 && strings.EqualFold(args[n-2], "as") {
+			s.name = strings.ToLower(args[n-1])
+			args = args[:n-2]
+		}
+		if len(args) > 0 {
+			s.custom = s.stages[strings.ToLower(args[len(args)-1])]
+		}
+	case "SHELL":
+		var args []string
+		if json.Unmarshal([]byte(command), &args) != nil || len(args) == 0 {
+			return // The frontend validates the instruction.
+		}
+		interpreter := path.Base(args[0])
+		if len(args) > 1 && (interpreter == "env" || interpreter == "busybox") {
+			interpreter = path.Base(args[1])
+		}
+		switch interpreter {
+		case "sh", "bash", "ash", "dash", "ksh", "mksh", "zsh":
+			s.custom = false
+		default:
+			s.custom = true
+		}
+	}
+}
 
 func splitInstruction(header string) (string, string) {
 	header = strings.TrimSpace(header)
@@ -92,13 +139,15 @@ func instructionHeredocs(command string) ([]parser.Heredoc, error) {
 	return docs, parseErr
 }
 
-// COPY/ADD arguments use Dockerfile word syntax, not shell redirections. For
-// example, a source filename containing << is not a heredoc operator.
-func dockerfileHeredocs(command string) ([]parser.Heredoc, error) {
+// COPY, ADD and RUN with a custom interpreter only need Dockerfile-level
+// heredoc boundaries. A filename or expression containing << is not a redirect.
+func dockerfileHeredocs(instruction, command string) ([]parser.Heredoc, error) {
 	lex := shell.NewLex('\\')
 	lex.RawQuotes, lex.RawEscapes, lex.SkipUnsetEnv = true, true, true
 	words, err := lex.ProcessWords(command, shell.EnvsFromSlice(nil))
-	if err != nil {
+	// Match BuildKit's heredocsFromLine for custom RUN commands. Their
+	// quoting rules need not match the Dockerfile shell lexer.
+	if err != nil && instruction != "RUN" {
 		return nil, err
 	}
 	var docs []parser.Heredoc

@@ -28,6 +28,8 @@
 
 建议直接使用 `COPY <<'EOF' /file`，需要设置权限时单独执行 `RUN chmod`。原生 `COPY`、`ADD` 和 `RUN <<EOF` heredoc 保持原样。持久化入口校验原始 Dockerfile，执行器改写工作副本，路由仍使用原上下文的摘要。
 
+显式指定 `SHELL ["python3", "-c"]` 等解释器时，预处理器会原样保留 `RUN print(1<<3)`。直接引用前面命名阶段的构建阶段会继承解释器设置。切回 `/bin/sh` 等可识别的 Shell 后恢复 Shell 处理。预处理器无法推断外部基础镜像内置的解释器。
+
 ### 选择构建模式
 
 省略 `mode` 即可跟随部署的默认配置。默认配置下，`routed_target` 与请求的镜像地址一致。各模式的 `routingEnabled` 决定是否启用镜像仓库路由。未知模式名返回 HTTP 400。

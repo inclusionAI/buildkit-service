@@ -42,6 +42,7 @@ func TransformLegacyHeredocs(raw []byte) ([]byte, bool, error) {
 	changed := false
 	escape := byte('\\')
 	directives := &parser.DirectiveParser{}
+	var interpreter stageInterpreter
 
 	for idx := 0; idx < len(lines); idx++ {
 		start := idx
@@ -55,6 +56,7 @@ func TransformLegacyHeredocs(raw []byte) ([]byte, bool, error) {
 		plain, headerEnd := instructionHeader(lines, start, escape)
 		idx = headerEnd
 		instruction, command := splitInstruction(plain)
+		interpreter.observe(instruction, command)
 		onbuild := instruction == "ONBUILD"
 		if onbuild {
 			instruction, command = splitInstruction(command)
@@ -67,16 +69,20 @@ func TransformLegacyHeredocs(raw []byte) ([]byte, bool, error) {
 		indent := plain[:len(plain)-len(strings.TrimLeft(plain, " \t"))]
 		plain = indent + instruction + " " + strings.TrimSpace(command)
 
-		if runCatAppendHeredocPattern.MatchString(plain) {
-			return nil, false, fmt.Errorf("line %d: append heredoc with cat >> is not supported; use Dockerfile COPY heredoc or split the append into an explicit RUN", start+1)
-		}
-
-		spec, ok, err := parseLegacyCatHeredoc(plain, start+1)
-		if err != nil {
-			return nil, false, err
-		}
-		if ok && (onbuild || strings.ContainsAny(spec.target, "$`\\\"'~*?[]{};&|<>()")) {
-			ok = false // COPY cannot preserve shell expansion or command syntax in the target.
+		shellRun := instruction == "RUN" && !interpreter.custom
+		var spec legacyHeredocSpec
+		var ok bool
+		if shellRun {
+			if runCatAppendHeredocPattern.MatchString(plain) {
+				return nil, false, fmt.Errorf("line %d: append heredoc with cat >> is not supported; use Dockerfile COPY heredoc or split the append into an explicit RUN", start+1)
+			}
+			spec, ok, err = parseLegacyCatHeredoc(plain, start+1)
+			if err != nil {
+				return nil, false, err
+			}
+			if ok && (onbuild || strings.ContainsAny(spec.target, "$`\\\"'~*?[]{};&|<>()")) {
+				ok = false // COPY cannot preserve shell expansion or command syntax in the target.
+			}
 		}
 		command, err = heredocArguments(command, escape)
 		if err != nil {
@@ -87,15 +93,15 @@ func TransformLegacyHeredocs(raw []byte) ([]byte, bool, error) {
 			continue
 		}
 		var docs []parser.Heredoc
-		if instruction == "RUN" {
+		if shellRun {
 			docs, err = instructionHeredocs(command)
 		} else {
-			docs, err = dockerfileHeredocs(command)
+			docs, err = dockerfileHeredocs(instruction, command)
 		}
 		if err != nil {
 			return nil, false, fmt.Errorf("Dockerfile line %d: %w", start+1, err)
 		}
-		if instruction == "RUN" && len(docs) > 0 && !ok && !nativeRunHeredoc(command) {
+		if shellRun && len(docs) > 0 && !ok && !nativeRunHeredoc(command) {
 			return nil, false, fmt.Errorf("Dockerfile line %d: unsupported RUN heredoc %q; shell command chains, append redirects and other complex forms cannot be safely rewritten; split file creation into a standalone RUN cat > /path <<'EOF', or use native COPY <<'EOF' /path with separate RUN instructions", start+1, docs[0].Name)
 		}
 		for _, doc := range docs {

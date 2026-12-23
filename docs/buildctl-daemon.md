@@ -28,6 +28,8 @@ Both entry types rewrite a standalone `RUN cat > /file <<'EOF'` or `RUN cat <<'E
 
 Prefer `COPY <<'EOF' /file` with a separate `RUN chmod` instruction if needed. Native `COPY`, `ADD` and `RUN <<EOF` heredocs pass through unchanged. The durable entry validates the original Dockerfile and the executor rewrites its working copy, retaining the original source digest for routing.
 
+With an explicit interpreter such as `SHELL ["python3", "-c"]`, the preprocessor leaves `RUN print(1<<3)` unchanged. It follows literal references to earlier named stages and resumes shell handling after a switch to a recognized shell such as `/bin/sh`. It cannot infer an external base image's configured interpreter.
+
 ### Select a build mode
 
 Omit `mode` to follow the deployment default. The default configuration keeps the requested image as `routed_target`. Each mode's `routingEnabled` setting controls registry selection. Unknown mode names return HTTP 400.
