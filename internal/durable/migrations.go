@@ -66,6 +66,15 @@ var migration018 string
 //go:embed migrations/019_direct_flights.sql
 var migration019 string
 
+//go:embed migrations/020_conversions.sql
+var migration020 string
+
+//go:embed migrations/021_build_failure_info.sql
+var migration021 string
+
+//go:embed migrations/022_export_failure_info.sql
+var migration022 string
+
 // Keep migrations in ascending version order.
 var migrationFiles = []struct {
 	version int
@@ -90,6 +99,9 @@ var migrationFiles = []struct {
 	{17, migration017},
 	{18, migration018},
 	{19, migration019},
+	{20, migration020},
+	{21, migration021},
+	{22, migration022},
 }
 
 // Migrate applies missing schema versions in order and serializes concurrent startup.

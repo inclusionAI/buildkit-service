@@ -205,11 +205,7 @@ type buildCacheSummary struct {
 	FullMutableEligible bool `json:"full_mutable_eligible"`
 }
 
-type buildFailureInfo struct {
-	Code          string `json:"code"`
-	Phase         string `json:"phase"`
-	RegistryError bool   `json:"registry_error"`
-}
+type buildFailureInfo = durable.BuildFailureInfo
 
 type buildTask struct {
 	ID               string             `json:"id"`
@@ -759,6 +755,9 @@ func (s *buildServer) routes() *echo.Echo {
 			v2.Use(bearerAuthMiddleware(s.cfg.AuthToken))
 		}
 		s.durableBuildRoutes(v2)
+		v2.GET("/intake-ready", s.durableReady)
+		v2.HEAD("/images", s.handleHeadImage)
+		v2.POST("/conversions", s.durableConversion)
 		return e
 	}
 	v1.POST("/builds", s.handleCreateBuild)
@@ -873,8 +872,7 @@ func (r *registryImageChecker) inspectImage(ctx context.Context, image, format s
 	if err != nil {
 		return imageCheckResult{}, err
 	}
-	allowedNetworkHosts, ok := r.hostRules[normalizeRegistryHost(registry)]
-	if !ok {
+	if _, ok := r.hostRules[normalizeRegistryHost(registry)]; !ok {
 		return imageCheckResult{}, &registryNotAllowedError{host: registry}
 	}
 	if r.slots != nil {
@@ -886,53 +884,12 @@ func (r *registryImageChecker) inspectImage(ctx context.Context, image, format s
 		}
 	}
 
-	dockerConfig, err := dockerconfig.Load(r.configDir)
+	client, authorizer, err := r.registryClient(registry)
 	if err != nil {
-		return imageCheckResult{}, fmt.Errorf("load docker config: %w", err)
+		return imageCheckResult{}, err
 	}
-	credentials := func(host string) (string, string, error) {
-		for _, candidate := range registryCredentialHosts(host) {
-			auth, err := dockerConfig.GetAuthConfig(candidate)
-			if err != nil {
-				return "", "", err
-			}
-			if auth.RegistryToken != "" {
-				return "", auth.RegistryToken, nil
-			}
-			if auth.IdentityToken != "" {
-				return "", auth.IdentityToken, nil
-			}
-			if auth.Username != "" || auth.Password != "" {
-				return auth.Username, auth.Password, nil
-			}
-		}
-		return "", "", nil
-	}
-
-	timeout := r.timeout
-	if timeout <= 0 {
-		timeout = defaultRegistryTimeout
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	checkCtx, cancel := context.WithTimeout(ctx, client.Timeout)
 	defer cancel()
-	baseTransport := r.transport
-	if baseTransport == nil {
-		baseTransport = http.DefaultTransport
-	}
-	transport := &registryCheckTransport{
-		base:           baseTransport,
-		allowedHosts:   allowedNetworkHosts,
-		registryHost:   normalizeRegistryHost(registry),
-		allowPlainHTTP: registryUsesPlainHTTP(registry),
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	authorizer := containerddocker.NewDockerAuthorizer(containerddocker.WithAuthClient(client), containerddocker.WithAuthCreds(credentials))
 	resolver := containerddocker.NewResolver(containerddocker.ResolverOptions{
 		Client:     client,
 		Authorizer: authorizer,
@@ -958,6 +915,56 @@ func (r *registryImageChecker) inspectImage(ctx context.Context, image, format s
 		MediaType: descriptor.MediaType,
 		Size:      descriptor.Size,
 	}, nil
+}
+
+// Registry inspection and conversion must use the same credential and host policy.
+func (r *registryImageChecker) registryClient(registry string) (*http.Client, containerddocker.Authorizer, error) {
+	dockerConfig, err := dockerconfig.Load(r.configDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load docker config: %w", err)
+	}
+	credentials := func(host string) (string, string, error) {
+		for _, candidate := range registryCredentialHosts(host) {
+			auth, err := dockerConfig.GetAuthConfig(candidate)
+			if err != nil {
+				return "", "", err
+			}
+			if auth.RegistryToken != "" {
+				return "", auth.RegistryToken, nil
+			}
+			if auth.IdentityToken != "" {
+				return "", auth.IdentityToken, nil
+			}
+			if auth.Username != "" || auth.Password != "" {
+				return auth.Username, auth.Password, nil
+			}
+		}
+		return "", "", nil
+	}
+
+	timeout := r.timeout
+	if timeout <= 0 {
+		timeout = defaultRegistryTimeout
+	}
+	baseTransport := r.transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	transport := &registryCheckTransport{
+		base:           baseTransport,
+		allowedHosts:   r.hostRules[normalizeRegistryHost(registry)],
+		registryHost:   normalizeRegistryHost(registry),
+		allowPlainHTTP: registryUsesPlainHTTP(registry),
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	authorizer := containerddocker.NewDockerAuthorizer(containerddocker.WithAuthClient(client), containerddocker.WithAuthCreds(credentials))
+	return client, authorizer, nil
 }
 
 func registryCredentialHosts(host string) []string {
@@ -1483,7 +1490,12 @@ func (s *buildServer) runBuildStepAttempt(id string, snapshot *buildTask, step b
 		}
 
 		started := time.Now()
-		s.store.update(id, func(task *buildTask) {
+		// A slot may become available after cancellation but before ctx.Done
+		// is observed. Never move a terminal task back to running.
+		current, ok := s.store.update(id, func(task *buildTask) {
+			if task.Status != buildStatusQueued {
+				return
+			}
 			if task.StartedAt == nil {
 				task.StartedAt = &started
 			}
@@ -1491,6 +1503,11 @@ func (s *buildServer) runBuildStepAttempt(id string, snapshot *buildTask, step b
 			task.BuildkitAddr = slot.addr.addr
 			task.NodeIP = slot.addr.nodeIP
 		})
+		if !ok || current.Status != buildStatusRunning {
+			<-slot.sem
+			releaseGlobal()
+			return nil, context.Canceled
+		}
 		fmt.Fprintf(logFile, "build %s image %s on %s\n", step.Format, step.Image, slot.addr.addr)
 		var cacheSummary buildCacheSummary
 		var cacheSummarySink *buildCacheSummary

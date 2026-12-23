@@ -231,7 +231,7 @@ func TestGatewayExportFailureReturnedByGET(t *testing.T) {
 	if err = f.store.StartSolve(ctx, l, "oci"); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.store.RecordExportFailure(ctx, l, "oci", "worker-fingerprint", durable.ExportRegistryGateway); err != nil {
+	if err = f.store.RecordExportFailure(ctx, l, "oci", "worker-fingerprint", durable.ExportRegistryGateway, nil); err != nil {
 		t.Fatal(err)
 	}
 	pick, err := f.store.ExpiredPush(ctx, "test")

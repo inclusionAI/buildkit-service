@@ -21,6 +21,7 @@ var ErrBuildDeadlineTooLong = errors.New("timeout_seconds exceeds the configured
 
 // SubmitRequest combines the input stream and the options fixed at admission.
 type SubmitRequest struct {
+	Conversion    bool // Coalesce in-flight native conversions in this entry scope.
 	SyncWaitToken string
 	SyncWaitTTL   time.Duration
 	Image         string
@@ -91,7 +92,7 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 	}
 	// A burst can queue behind other admissions before the input body is consumed.
 	reserveCtx, cancelReserve := context.WithTimeout(ctx, min(a.UploadTTL, admissionDBTimeout))
-	err := a.Store.ReserveUpload(reserveCtx, UploadReservation{
+	reservation := UploadReservation{
 		BuildID:         buildID,
 		ObjectKey:       key,
 		ReservedBytes:   charge,
@@ -103,8 +104,19 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 		ImageType:       req.ImageType,
 		Push:            req.Push,
 		ExpiresIn:       a.UploadTTL,
-	})
+	}
+	var err error
+	var existing *BuildRecord
+	if req.Conversion {
+		existing, err = a.Store.reserveConversion(reserveCtx, &reservation)
+		key = reservation.ObjectKey
+	} else {
+		err = a.Store.ReserveUpload(reserveCtx, reservation)
+	}
 	cancelReserve()
+	if existing != nil && err == nil {
+		return existing, FileRef{StoreID: existing.FileStoreID, Key: existing.ObjectKey, Bytes: existing.FileBytes, SHA256: existing.SHA256}, nil
+	}
 	if err != nil {
 		return nil, FileRef{}, fmt.Errorf("reserve upload: %w", err)
 	}

@@ -1389,6 +1389,28 @@ func TestRetryableBuildkitAddrErrorRequiresBuildkitAddressForDialErrors(t *testi
 	}
 }
 
+func TestCanceledTaskCannotRestartAfterSlotAcquisition(t *testing.T) {
+	server := newTestServer(t, "", &fakeRunner{})
+	server.globalSem = make(chan struct{}, 1)
+	// cancel records the terminal state before signaling the worker's context.
+	// Reproduce the interval when the worker still has its queued snapshot.
+	const id = "canceled-before-start"
+	server.store.add(&buildTask{ID: id, Status: buildStatusQueued, ctx: context.Background()})
+	snapshot, _ := server.store.get(id)
+	server.store.cancel(id)
+	_, err := server.runBuildStepAttempt(id, snapshot, buildStep{}, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("late start returned %v, want context.Canceled", err)
+	}
+	task, _ := server.store.cancel(id)
+	if task.Status != buildStatusCanceled || task.StartedAt != nil {
+		t.Fatalf("late start changed canceled task: status=%s started=%v", task.Status, task.StartedAt)
+	}
+	if len(server.globalSem) != 0 || len(server.pool.snapshot().slots[0].sem) != 0 {
+		t.Fatal("late start leaked a build slot")
+	}
+}
+
 func TestCancelRunningBuild(t *testing.T) {
 	runner := &fakeRunner{block: make(chan struct{})}
 	server := newTestServer(t, "", runner)

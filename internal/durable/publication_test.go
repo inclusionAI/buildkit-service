@@ -219,10 +219,11 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 			if err := s.ObserveExecutionSolve(ctx, l, "oci", "original"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.RecordExportFailure(ctx, l, "oci", "replaced", ExportFailed); !errors.Is(err, ErrLeaseLost) {
+			if err := s.RecordExportFailure(ctx, l, "oci", "replaced", ExportFailed, nil); !errors.Is(err, ErrLeaseLost) {
 				t.Fatal("wrong worker", err)
 			}
-			if err := s.RecordExportFailure(ctx, l, "oci", "original", ExportRegistryAuthTLS); err != nil {
+			info := &BuildFailureInfo{Code: "acr_transport", Phase: "push", RegistryError: true}
+			if err := s.RecordExportFailure(ctx, l, "oci", "original", ExportRegistryAuthTLS, info); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.RenewExecution(ctx, l, time.Minute); !errors.Is(err, ErrLeaseLost) {
@@ -246,6 +247,13 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 				b, err := s.GetBuild(ctx, "scope", id)
 				if err != nil || b.State != state {
 					t.Fatal(b, err)
+				}
+				if state == "failed" {
+					if b.FailureInfo == nil || *b.FailureInfo != *info {
+						t.Fatalf("missing failure evidence: %+v", b.FailureInfo)
+					}
+				} else if b.FailureInfo != nil {
+					t.Fatalf("exposed tentative failure while %s", state)
 				}
 			}
 			expect("running")
@@ -320,7 +328,7 @@ func TestReportedExportFailureRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				b, err := s.GetBuild(ctx, "scope", id)
-				if err != nil || b.State != "canceled" || !strings.Contains(b.Error, ExportRegistryAuthTLS) {
+				if err != nil || b.State != "canceled" || b.FailureInfo != nil || !strings.Contains(b.Error, ExportRegistryAuthTLS) {
 					t.Fatal(b, err)
 				}
 			}

@@ -120,8 +120,13 @@ spec:
             {{- if and (or (not $entry) $checkRoutes) $a.acrRoutingTargets }}
             - {{ printf "--acr-routing-targets-json=%s" ($a.acrRoutingTargets | toJson) | quote }}
             {{- end }}
-            {{- if $entry }}
+            {{- if or $entry $a.executor.publishRepositories }}
             - {{ printf "--executor-publish-repository=%s" $a.executor.publishRepositories | quote }}
+            {{- end }}
+            {{- if and $a.executor.publishRepositories $a.executor.publishTagPrefix }}
+            - {{ printf "--executor-publish-tag-prefix=%s" $a.executor.publishTagPrefix | quote }}
+            {{- end }}
+            {{- if $entry }}
             - "--listen=:8080"
             - "--auth-token=$(BUILDCTL_DAEMON_TOKEN)"
             - "--keep-ttl=30m"
@@ -158,10 +163,6 @@ spec:
             - "--executor-publication-concurrency={{ $cfg.publicationConcurrency }}"
             {{- end }}
             {{- if $cfg.publishRepositories }}
-            - {{ printf "--executor-publish-repository=%s" $cfg.publishRepositories | quote }}
-            {{- with $cfg.publishTagPrefix }}
-            - {{ printf "--executor-publish-tag-prefix=%s" . | quote }}
-            {{- end }}
             - "--publication-docker-config=/registry"
             {{- end }}
             {{- end }}

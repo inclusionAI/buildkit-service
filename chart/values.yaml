@@ -53,19 +53,20 @@ registries:
   #     serviceName: registry-private
   #     enabled: true
 
-# Optional buildkitd.toml. Enable to configure registry mirrors used by
-# Dockerfile FROM pulls. Mirror strings must not include http:// or https://;
-# set per-mirror scheme via registryConfigs (for example http=true for the
-# package-mirror registry Service).
+# Optional buildkitd.toml for worker settings and Dockerfile FROM pulls.
 buildkitdConfig:
   configMapName: ""
   enabled: true
   path: /etc/buildkit/buildkitd.toml
+  # Generate routes to selected Package Mirror Services, even in a separate
+  # release. Set to false when those Services are unavailable. Manual registry
+  # entries and mirror Service deployment are independent of this switch.
+  usePackageMirrorRegistries: true
   # Optional CNI network definition. When non-empty, the chart renders it as
   # cni.json and mounts it at worker.oci.cniConfigPath.
   cniConfig: {}
-  # Extra manual entries. Mirrors for registries are rendered
-  # automatically.
+  # Omit the scheme from mirror addresses. Use registryConfigs to specify
+  # HTTP or custom TLS settings for each upstream or mirror.
   registryMirrors: []
   registryConfigs: []
   system:

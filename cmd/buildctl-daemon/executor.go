@@ -84,12 +84,14 @@ type executorStore interface {
 	SealOutput(context.Context, *durable.ExecutionLease, durable.Publication) error
 	PublicationForExecution(context.Context, *durable.ExecutionLease) (durable.Publication, error)
 	AdvancePublication(context.Context, durable.Publication, bool) (bool, error)
+	SkipConversionPublication(context.Context, durable.Publication) (bool, error)
 	StartSolve(context.Context, *durable.ExecutionLease, string) error
 	UpdateRoutedTarget(context.Context, *durable.ExecutionLease, string) error
-	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string) error
+	PinConversionSource(context.Context, *durable.ExecutionLease, string) error
+	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string, *durable.BuildFailureInfo) error
 	ObserveExecutionSolve(context.Context, *durable.ExecutionLease, string, string) error
 	CompleteExecutionOCI(context.Context, *durable.ExecutionLease) error
-	FinishExecution(context.Context, *durable.ExecutionLease, durable.ExecutionOutcome, string, time.Duration) error
+	FinishExecutionWithFailure(context.Context, *durable.ExecutionLease, durable.ExecutionOutcome, string, time.Duration, *durable.BuildFailureInfo) error
 	ReapExecutions(context.Context, string, int) (int, error)
 }
 
@@ -537,6 +539,7 @@ func (x *buildExecutor) claimNext(ctx context.Context, allowPush bool) (*durable
 }
 
 type executionResult struct {
+	failure *buildFailureInfo
 	reused  bool
 	outcome durable.ExecutionOutcome
 	err     error
@@ -618,10 +621,25 @@ func (x *buildExecutor) execute(parent context.Context, l *durable.ExecutionLeas
 	}
 	op, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return x.store.FinishExecution(op, l, r.outcome, detail, r.backoff)
+	return x.store.FinishExecutionWithFailure(op, l, r.outcome, detail, r.backoff, r.failure)
 }
 
-func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease, logs *executorLog, prepared func()) executionResult {
+// A completed exporter vertex may identify a gateway failure even when
+// the final Solve error only reports a broken pipe.
+func classifyExportFailure(f *workerExportFailure) buildFailureInfo {
+	switch f.kind {
+	case durable.ExportRegistryInternal:
+		return buildFailureInfo{Code: "acr_http_500", Phase: "push", RegistryError: true}
+	case durable.ExportRegistryGateway:
+		return buildFailureInfo{Code: "acr_http_502", Phase: "push", RegistryError: true}
+	case durable.ExportRegistryTimeout:
+		return buildFailureInfo{Code: "acr_http_504", Phase: "push", RegistryError: true}
+	default:
+		return classifyBuildFailure(f.Error())
+	}
+}
+
+func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease, logs *executorLog, prepared func()) (result executionResult) {
 	b := l.Build
 	if b.Push && x.publication == nil {
 		return executionResult{outcome: durable.ExecutionFailed, err: errors.New("executor only accepts push=false")}
@@ -642,7 +660,22 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		return executionResult{outcome: durable.ExecutionFailed, err: err}
 	}
 	defer input.cleanup()
-	if _, err := x.routeBuild(ctx, l, input); err != nil {
+	if opts.Conversion {
+		defer func() {
+			if result.err != nil {
+				// Classify failures before sanitizing the stored diagnostic.
+				message := result.err.Error()
+				if strings.Contains(message, "://") || strings.Contains(message, "?") {
+					failure := classifyBuildFailure(message)
+					result.failure = &failure
+					result.err = fmt.Errorf("native conversion failed (%s)", failure.Code)
+				}
+			}
+		}()
+		if !b.Push || b.ImageType != imageTypeNydus || b.RoutedTarget != b.Image || hasNydusV3Suffix(b.Image) {
+			return executionResult{outcome: durable.ExecutionFailed, err: errors.New("invalid stored native conversion")}
+		}
+	} else if _, err := x.routeBuild(ctx, l, input); err != nil {
 		if errors.Is(err, errRouteConfig) {
 			return executionResult{outcome: durable.ExecutionFailed, err: err}
 		}
@@ -679,6 +712,12 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			if x.cfg.Executor.directPush {
 				step.Image = target
 			}
+			if opts.Conversion {
+				// Check publication policy before looking up any source metadata.
+				if result := x.prepareConversion(ctx, l, input, opts.SourceDigest, logs); result != nil {
+					return *result
+				}
+			}
 			if step.BaseImage != "" {
 				dir, base, err := createNydusFromOCIContext(input.dir, l.OCISource, map[string]string{exporterImageDigestKey: l.OCIDigest})
 				if err != nil {
@@ -689,7 +728,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			}
 		}
 		var receipt durable.DirectReceipt
-		if x.cfg.Executor.directPush && b.Push && !opts.NoCache && (b.ImageType == imageTypeOCI || b.ImageType == imageTypeNydus) {
+		if !opts.Conversion && x.cfg.Executor.directPush && b.Push && !opts.NoCache && (b.ImageType == imageTypeOCI || b.ImageType == imageTypeNydus) {
 			var done bool
 			receipt, done = x.tryDirect(ctx, l, step.Image)
 			if done {
@@ -716,7 +755,14 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		if b.Push && x.registryWindow != nil {
 			registryEpoch = x.registryWindow.startSolve()
 		}
-		exporter, err := x.solveWithObservation(ctx, l, req, fingerprint, logs)
+		// Registry diagnostics may contain signed blob URLs. Native tasks
+		// have no user build steps, so report only controlled progress.
+		var progress io.Writer = logs
+		if opts.Conversion {
+			_, _ = io.WriteString(logs, "converting pinned OCI source to Nydus\n")
+			progress = io.Discard
+		}
+		exporter, err := x.solveWithObservation(ctx, l, req, fingerprint, progress)
 		var failure *workerExportFailure
 		hasExportFailure := err != nil && b.Push && errors.As(err, &failure)
 		if b.Push && x.registryWindow != nil {
@@ -731,19 +777,21 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), err: fmt.Errorf("%s export: %s: %w", step.Format, failure.kind, err)}
 		}
 		if hasExportFailure {
+			// Classify before replacing registry diagnostics with a safe retry marker.
+			info := classifyExportFailure(failure)
 			// The exporter reported its terminal error and Build joined the status
 			// stream. Only this generation can write its private attempt tag.
 			attempt, checkErr := x.publication.checkManifestTag(ctx, step.Image)
 			switch {
 			case errors.Is(checkErr, errdefs.ErrNotFound):
-				return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), err: fmt.Errorf("%s export: %s", step.Format, failure.kind)}
+				return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), failure: &info, err: fmt.Errorf("%s export: %s", step.Format, failure.kind)}
 			case checkErr == nil:
 				// A lost response can coexist with a complete manifest. Verify its
 				// format and dependencies through the normal checkpoint below.
 				exporter = map[string]string{exporterImageDigestKey: attempt.Digest}
 				err = nil
 			default:
-				if recordErr := x.store.RecordExportFailure(ctx, l, step.Format, fingerprint, failure.kind); recordErr != nil {
+				if recordErr := x.store.RecordExportFailure(ctx, l, step.Format, fingerprint, failure.kind, &info); recordErr != nil {
 					return executionResult{err: recordErr}
 				}
 				return executionResult{err: err}

@@ -4,6 +4,8 @@ English · [简体中文](zh-CN/package-mirror.md)
 
 Replace the `registry.example.com` placeholders in the [chart defaults](../chart/values.yaml) using your own Helm values file. Build the Git cache, apt-cacher-ng and [registry cache](registry-lru.md) images you need from [chart/images](../chart/images/). Mirrors are disabled by default. Set `packageMirror.enabled=true` for the cache deployment and enable `mirror.enabled` on each selected registry. The worker release also needs the registry list when using a separately deployed mirror. To add private registries, supply the complete `registries` list and reference any image pull secrets in `packageMirror.imagePullSecrets`.
 
+Worker pull routes and cache deployment have independent switches. With `buildkitdConfig.usePackageMirrorRegistries=true` (the default), the worker gets routes to selected mirror Services even when `packageMirror.enabled=false`. For a separate cache release, set `packageMirror.namespaceOverride` to its namespace and use `mirror.always=true` on enabled registries that both releases must select. If those Services are unavailable, set `buildkitdConfig.usePackageMirrorRegistries=false` on the worker release. Manual `buildkitdConfig.registryMirrors` and `buildkitdConfig.registryConfigs` still apply.
+
 The chart starts each cache with one replica and autoscaling disabled. Size replicas, cache limits and volumes for your workload. Leave disk space for temporary files.
 
 For ECR Public replicas, set `packageMirror.ecrReuse.acrCache` to the private HTTP cache host and optional port without a URL scheme. Use `acr/<namespace>/<repository>` for replica targets. Docker Hub mappings work without a private cache.

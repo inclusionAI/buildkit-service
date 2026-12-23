@@ -38,6 +38,8 @@ type durableEntry struct {
 	accepted  atomic.Uint64
 }
 type httpBuildOptions struct {
+	Conversion    bool              `json:"conversion,omitempty"`
+	SourceDigest  string            `json:"source_digest,omitempty"`
 	Target        string            `json:"target,omitempty"`
 	Retry         int               `json:"retry"`
 	RetryInterval int               `json:"retry_interval_seconds"`
@@ -328,22 +330,30 @@ func (f *durableForm) nextFile() (*multipart.Part, error) {
 		f.values[name] = append(f.values[name], string(raw))
 	}
 }
-func (s *buildServer) durableCreate(c echo.Context) error {
+func (s *buildServer) acquireIntake(c echo.Context) error {
 	d := s.durable
-	s.submitting.Add(1)
-	defer s.submitting.Add(-1)
 	if blocked, reason := s.intakeAdmission(); blocked {
 		c.Response().Header().Set("X-Buildkit-Admission", reason)
 		// A keep-alive connection pinned to this draining Pod would keep hitting
 		// 503 until the drain window closes; close it so the client reconnects
 		// to a healthy Pod instead.
 		c.Response().Header().Set(echo.HeaderConnection, "close")
-		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
+		return &submitInputError{503, "daemon intake unavailable"}
 	}
 	if !d.slots.Try() {
 		c.Response().Header().Set("X-Buildkit-Admission", "upload-slots")
 		c.Response().Header().Set(echo.HeaderConnection, "close")
-		return durableHTTPError(c, &submitInputError{503, "daemon intake unavailable"})
+		return &submitInputError{503, "daemon intake unavailable"}
+	}
+	return nil
+}
+
+func (s *buildServer) durableCreate(c echo.Context) error {
+	d := s.durable
+	s.submitting.Add(1)
+	defer s.submitting.Add(-1)
+	if err := s.acquireIntake(c); err != nil {
+		return durableHTTPError(c, err)
 	}
 	held := true
 	defer func() {
@@ -494,9 +504,12 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 func durableView(rec *durable.BuildRecord) buildTaskView {
 	opts := httpBuildOptions{Retry: defaultBuildRetry, RetryInterval: int(defaultRetryInterval / time.Second)}
 	_ = json.Unmarshal(rec.Options, &opts)
-	// Keep the v1 error classification stable for clients that alert or retry by phase and code.
+	// Redacted diagnostics cannot be reclassified reliably. Older records
+	// without structured metadata retain the original classification rules.
 	var failure buildFailureInfo
-	if rec.Error != "" {
+	if rec.FailureInfo != nil {
+		failure = *rec.FailureInfo
+	} else if rec.Error != "" {
 		switch rec.Error {
 		case "oci export: " + durable.ExportRegistryInternal, "nydus export: " + durable.ExportRegistryInternal:
 			failure = buildFailureInfo{Code: "acr_http_500", Phase: "push", RegistryError: true}

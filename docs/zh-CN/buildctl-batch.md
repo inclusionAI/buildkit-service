@@ -6,6 +6,8 @@
 
 `contexts/` 下每个子目录都要包含 Dockerfile 和 `metadata.json`，例如 `{"target":"registry.example.org/team/demo:trial"}`。运行前替换目标地址，其他文件放在对应子目录内。
 
+批量构建在临时上下文中将独立的 `RUN cat > /file <<'EOF'` 或 `RUN cat <<'EOF' > /file` 改写为原生 `COPY` heredoc。请使用固定的文件路径。命令链、管道和追加重定向会在准备阶段报错并标明原始行号。需要写入文件并调整权限时，使用 `COPY <<'EOF' /file`，然后单独执行 `RUN chmod`。
+
 ```bash
 go run ./cmd/buildctl-batch build --image-dirs ./contexts \
   --addrs "${BUILDKIT_ADDRS:?}" --concurrency 1 --fail-fast

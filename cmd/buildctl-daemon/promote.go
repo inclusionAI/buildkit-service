@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"sync"
+	"sync/atomic"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
@@ -51,7 +52,7 @@ func (s *buildServer) handlePromoteImage(c echo.Context) error {
 	if !ok {
 		return c.NoContent(http.StatusServiceUnavailable)
 	}
-	err = r.promoteManifest(c.Request().Context(), src, dst, expected, nil)
+	err = r.promoteManifest(c.Request().Context(), src, dst, expected, false, nil)
 	var denied *registryNotAllowedError
 	switch {
 	case errors.Is(err, errPublicationConflict):
@@ -77,8 +78,11 @@ func (send publicationTransport) RoundTrip(req *http.Request) (*http.Response, e
 
 var errPublicationNotOwned = errors.New("publication lease not granted")
 
-func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, authorize func(context.Context) (bool, error)) error {
+func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, createOnly bool, authorize func(context.Context) (bool, error)) error {
 	checker := *r
+	if createOnly && authorize == nil {
+		return errPublicationNotOwned
+	}
 	if authorize != nil {
 		base := checker.transport
 		if base == nil {
@@ -94,8 +98,24 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 		}
 		path := "/v2/" + reference.Path(dst) + "/manifests/" + tag.Tag()
 		var once sync.Once
+		var targetMissing atomic.Bool
 		var armErr error
 		arm := func(ctx context.Context) error {
+			// The containerd pusher permits overwriting a different digest.
+			// For conversions require its own HEAD to have seen a missing tag,
+			// then confirm MANIFEST_UNKNOWN before arming or retrying a PUT.
+			if createOnly {
+				if !targetMissing.Load() {
+					return errPublicationConflict
+				}
+				exists, err := r.conversionDestinationExists(ctx, dst.String())
+				if err != nil {
+					return err
+				}
+				if exists {
+					return errPublicationConflict
+				}
+			}
 			once.Do(func() {
 				granted, err := authorize(ctx)
 				if err == nil && !granted {
@@ -119,8 +139,16 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 					}
 					return nil, err
 				}
+				if createOnly {
+					// Also request atomic creation where the registry supports it.
+					req = req.Clone(req.Context())
+					req.Header.Set("If-None-Match", "*")
+				}
 			}
 			resp, err := base.RoundTrip(req)
+			if createOnly && req.Method == http.MethodHead && req.URL.Host == host && req.URL.Path == path {
+				targetMissing.Store(err == nil && resp.StatusCode == http.StatusNotFound)
+			}
 			if err == nil && req.Method == http.MethodPut && (resp.StatusCode == 307 || resp.StatusCode == 308) {
 				resp.Body.Close()
 				return nil, fmt.Errorf("registry redirected manifest PUT: %s", resp.Status)
