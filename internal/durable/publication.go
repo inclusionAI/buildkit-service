@@ -243,7 +243,7 @@ func ExportRetryOutcome(kind string) ExecutionOutcome {
 	return ExecutionRetry
 }
 
-func (s *Store) RecordExportFailure(ctx context.Context, l *ExecutionLease, stage, fingerprint, kind string) error {
+func (s *Store) RecordExportFailure(ctx context.Context, l *ExecutionLease, stage, fingerprint, kind string, info *BuildFailureInfo) error {
 	if fingerprint == "" || (kind != ExportFailed && kind != ExportRegistryAuthTLS && !RegistryBackoff(kind)) {
 		return errors.New("invalid worker export evidence")
 	}
@@ -255,9 +255,9 @@ func (s *Store) RecordExportFailure(ctx context.Context, l *ExecutionLease, stag
 		if !l.Build.Push || stage == "" || b.stage != stage {
 			return ErrLeaseLost
 		}
-		tag, err := tx.Exec(ctx, `UPDATE execution_solves SET export_error=$5,export_error_at=clock_timestamp(),observed_worker=$6
+		tag, err := tx.Exec(ctx, `UPDATE execution_solves SET export_error=$5,export_error_at=clock_timestamp(),observed_worker=$6,export_failure_info=$7
         WHERE build_id=$1 AND generation=$2 AND stage=$3 AND solve_ref=$4 AND finished_at IS NULL
-        AND (observed_worker IS NULL OR observed_worker=$6)`, b.id, b.generation, stage, l.SolveRef(stage), kind, fingerprint)
+        AND (observed_worker IS NULL OR observed_worker=$6)`, b.id, b.generation, stage, l.SolveRef(stage), kind, fingerprint, info)
 		if err != nil {
 			return err
 		}
@@ -330,8 +330,8 @@ func (s *Store) recoverPush(ctx context.Context, p ExpiredPush, out *Publication
                 export_error_at=CASE WHEN COALESCE(export_error,$5::text) IS NOT NULL THEN COALESCE(export_error_at,clock_timestamp()) END,
                 manifest_missing_since=CASE WHEN COALESCE(export_error,$5::text) IS NOT NULL THEN COALESCE(manifest_missing_since,clock_timestamp()) END
                 WHERE build_id=$1 AND generation=$2 AND stage=$3 AND solve_ref=$4 AND finished_at IS NULL
-                RETURNING COALESCE(export_error,''),COALESCE(manifest_missing_since<=clock_timestamp()-interval '15 seconds',false)`,
-				b.id, b.generation, p.Stage, p.Ref, marker).Scan(&kind, &windowElapsed)
+                RETURNING COALESCE(export_error,''),COALESCE(manifest_missing_since<=clock_timestamp()-interval '15 seconds',false),export_failure_info`,
+				b.id, b.generation, p.Stage, p.Ref, marker).Scan(&kind, &windowElapsed, &b.failureInfo)
 			if err != nil {
 				return err
 			}

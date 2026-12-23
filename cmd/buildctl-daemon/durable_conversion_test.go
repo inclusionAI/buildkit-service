@@ -142,9 +142,29 @@ func TestDurableConversionLifecycle(t *testing.T) {
 }
 
 func TestDurableConversionRedactionPreservesFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		direct, exporter, recovery bool
+	}{
+		{"direct_solve", true, false, false},
+		{"direct_export", true, true, false},
+		{"staged_missing", false, true, false},
+		{"staged_recovery", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConversionFailure(t, tc.direct, tc.exporter, tc.recovery)
+		})
+	}
+}
+
+func testConversionFailure(t *testing.T, direct, exporter, recovery bool) {
 	f := newDurableHTTPFixture(t)
 	ctx := t.Context()
 	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if recovery && strings.Contains(r.URL.Path, "/manifests/durable-") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		io.WriteString(w, conversionUnknownManifest)
 	}))
@@ -179,29 +199,62 @@ func TestDurableConversionRedactionPreservesFailure(t *testing.T) {
 	// Exercise runStages, terminal storage and the public task view together.
 	x, _, _, runner := newAttemptFixture(t)
 	x.store, x.files = f.store, f.files
-	x.cfg.Executor.repository, x.cfg.Executor.directPush, x.cfg.Executor.ttl = repo, true, time.Minute
+	x.cfg.Executor.repository, x.cfg.Executor.directPush, x.cfg.Executor.ttl = repo, direct, time.Minute
 	x.publication = newTestRegistryImageChecker(host, time.Second, t.TempDir())
 	runner.err = errors.New("failed to push: unexpected status from PUT request to https://registry.example.test/v2/team/app/blobs/upload?sig=private-query: 403 Forbidden")
-	if err := x.execute(ctx, lease, func() {}); err != nil {
-		t.Fatal(err)
+	if exporter {
+		runner.err = &workerExportFailure{cause: runner.err, kind: exportErrorKind(runner.err.Error())}
 	}
-	resp, body, msg := compat.Do(f.client, http.MethodGet, "/v2/builds/"+rec.ID, nil, nil)
-	var view buildTaskView
-	if msg != "" || resp.StatusCode != http.StatusOK || json.Unmarshal(body, &view) != nil || view.Status != "failed" {
-		t.Fatalf("invalid task response: %s %s", msg, body)
-	}
-	if view.ErrorCode != "acr_http_403" || view.ErrorPhase != "push" || !view.RegistryError {
-		t.Fatalf("lost registry classification: %s", body)
-	}
-	var detail string
-	if err := f.admin.QueryRow(ctx, "SELECT detail FROM "+f.schema+".execution_attempts WHERE build_id=$1", rec.ID).Scan(&detail); err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []string{string(body), detail} {
+	checkSafe := func(value string) {
+		t.Helper()
 		if strings.Contains(value, "https://") || strings.Contains(value, "private-query") {
 			t.Fatal("stored or returned a signed registry URL")
 		}
 	}
+	err = x.execute(ctx, lease, func() {})
+	if recovery {
+		if err == nil {
+			t.Fatal("expected an inconclusive private tag lookup")
+		}
+		checkSafe(err.Error())
+		pick, err := f.store.ExpiredPush(ctx, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.RecoverMissingPush(ctx, pick, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.admin.Exec(ctx, "UPDATE "+f.schema+".execution_solves SET manifest_missing_since=clock_timestamp()-interval '16 seconds' WHERE build_id=$1", rec.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.RecoverMissingPush(ctx, pick, true); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.store.GetBuild(ctx, "test", rec.ID)
+	want := durable.BuildFailureInfo{Code: "acr_http_403", Phase: "push", RegistryError: true}
+	if err != nil || stored.FailureInfo == nil || *stored.FailureInfo != want {
+		t.Fatalf("lost terminal classification: %+v (%v)", stored.FailureInfo, err)
+	}
+	for _, version := range []string{"v1", "v2"} {
+		resp, body, msg := compat.Do(f.client, http.MethodGet, "/"+version+"/builds/"+rec.ID, nil, nil)
+		checkSafe(string(body))
+		var view buildTaskView
+		if msg != "" || resp.StatusCode != http.StatusOK || json.Unmarshal(body, &view) != nil || view.Status != "failed" {
+			t.Fatalf("invalid %s task response: %s %s", version, msg, body)
+		}
+		if view.ErrorCode != want.Code || view.ErrorPhase != want.Phase || !view.RegistryError {
+			t.Fatalf("%s lost registry classification: %s", version, body)
+		}
+	}
+	var detail, solve string
+	if err := f.admin.QueryRow(ctx, "SELECT a.detail,to_jsonb(s)::text FROM "+f.schema+".execution_attempts a JOIN "+f.schema+".execution_solves s USING(build_id,generation) WHERE build_id=$1", rec.ID).Scan(&detail, &solve); err != nil {
+		t.Fatal(err)
+	}
+	checkSafe(detail)
+	checkSafe(solve)
 }
 
 func TestDurableConversionRetryUsesPinnedSource(t *testing.T) {

@@ -699,7 +699,7 @@ func TestRegistryRetryOnSameBuildAndWorkerCapacity(t *testing.T) {
 		}
 		if attempt < 2 {
 			kind := []string{ExportRegistryGateway, ExportRegistryInternal}[attempt]
-			if err := s.RecordExportFailure(ctx, lease, "oci", "fp", kind); err != nil {
+			if err := s.RecordExportFailure(ctx, lease, "oci", "fp", kind, nil); err != nil {
 				t.Fatal(err)
 			}
 			pick, err := s.ExpiredPush(ctx, "test")

@@ -220,6 +220,9 @@ func TestConversionMigrationUpgrade(t *testing.T) {
 		if _, err = conn.Exec(ctx, "SELECT failure_info FROM builds LIMIT 0"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err = conn.Exec(ctx, "SELECT export_failure_info FROM execution_solves LIMIT 0"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

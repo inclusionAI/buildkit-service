@@ -31,6 +31,7 @@ type attemptTestStore struct {
 	stages       []string
 	completedOCI bool
 	outcome      durable.ExecutionOutcome
+	failure      *durable.BuildFailureInfo
 	seq          int64
 	routed       []string
 	routeErr     error
@@ -65,8 +66,8 @@ func (s *attemptTestStore) CompleteExecutionOCI(context.Context, *durable.Execut
 	s.completedOCI = true
 	return nil
 }
-func (s *attemptTestStore) FinishExecutionWithFailure(_ context.Context, _ *durable.ExecutionLease, out durable.ExecutionOutcome, _ string, _ time.Duration, _ *durable.BuildFailureInfo) error {
-	s.outcome = out
+func (s *attemptTestStore) FinishExecutionWithFailure(_ context.Context, _ *durable.ExecutionLease, out durable.ExecutionOutcome, _ string, _ time.Duration, info *durable.BuildFailureInfo) error {
+	s.outcome, s.failure = out, info
 	return nil
 }
 func (s *attemptTestStore) FinishExecutionLog(context.Context, *durable.ExecutionLease, bool) error {
@@ -492,8 +493,8 @@ type exportEvidenceStore struct {
 	stage, worker, kind string
 }
 
-func (s *exportEvidenceStore) RecordExportFailure(_ context.Context, _ *durable.ExecutionLease, stage, worker, kind string) error {
-	s.stage, s.worker, s.kind = stage, worker, kind
+func (s *exportEvidenceStore) RecordExportFailure(_ context.Context, _ *durable.ExecutionLease, stage, worker, kind string, info *durable.BuildFailureInfo) error {
+	s.stage, s.worker, s.kind, s.failure = stage, worker, kind, info
 	return nil
 }
 func TestPushRecordsWorkerFailureButLeavesDroppedReplyUncertain(t *testing.T) {
@@ -529,15 +530,32 @@ func TestOwnerRetriesConfirmedExportFailureWhenPrivateTagIsAbsent(t *testing.T) 
 	}))
 	defer srv.Close()
 	host := strings.TrimPrefix(srv.URL, "http://")
-	x, l, base, runner := newAttemptFixture(t)
-	x.publication = newTestRegistryImageChecker(host, time.Second, t.TempDir())
-	x.cfg.Executor.repository = host + "/pilot"
-	x.cfg.Executor.tagPrefix = "test-"
-	l.Build.Image = x.cfg.Executor.repository + ":test-image"
-	l.Build.Push = true
-	runner.err = &workerExportFailure{io.ErrUnexpectedEOF, durable.ExportFailed}
-	if err := x.execute(t.Context(), l, func() {}); err != nil || base.outcome != durable.ExecutionRetry {
-		t.Fatal("expected fenced retry without background recovery", err, base.outcome)
+	for _, tc := range []struct {
+		name  string
+		cause error
+		kind  string
+		want  durable.ExecutionOutcome
+		code  string
+	}{
+		{"EOF", io.ErrUnexpectedEOF, durable.ExportFailed, durable.ExecutionRetry, ""},
+		{"forbidden", errors.New("failed to push: https://registry.example.test/v2/team/app?sig=private-query: 403 Forbidden"), durable.ExportFailed, durable.ExecutionRetry, "acr_http_403"},
+		{"gateway", io.ErrClosedPipe, durable.ExportRegistryGateway, durable.ExecutionRegistryWait, "acr_http_502"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, l, base, runner := newAttemptFixture(t)
+			x.publication = newTestRegistryImageChecker(host, time.Second, t.TempDir())
+			x.cfg.Executor.repository = host + "/pilot"
+			x.cfg.Executor.tagPrefix = "test-"
+			l.Build.Image = x.cfg.Executor.repository + ":test-image"
+			l.Build.Push = true
+			runner.err = &workerExportFailure{tc.cause, tc.kind}
+			if err := x.execute(t.Context(), l, func() {}); err != nil || base.outcome != tc.want {
+				t.Fatal("expected fenced retry without background recovery", err, base.outcome)
+			}
+			if tc.code != "" && (base.failure == nil || base.failure.Code != tc.code || base.failure.Phase != "push" || !base.failure.RegistryError) {
+				t.Fatalf("lost exporter classification: %+v", base.failure)
+			}
+		})
 	}
 }
 

@@ -88,7 +88,7 @@ type executorStore interface {
 	StartSolve(context.Context, *durable.ExecutionLease, string) error
 	UpdateRoutedTarget(context.Context, *durable.ExecutionLease, string) error
 	PinConversionSource(context.Context, *durable.ExecutionLease, string) error
-	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string) error
+	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string, *durable.BuildFailureInfo) error
 	ObserveExecutionSolve(context.Context, *durable.ExecutionLease, string, string) error
 	CompleteExecutionOCI(context.Context, *durable.ExecutionLease) error
 	FinishExecutionWithFailure(context.Context, *durable.ExecutionLease, durable.ExecutionOutcome, string, time.Duration, *durable.BuildFailureInfo) error
@@ -624,6 +624,21 @@ func (x *buildExecutor) execute(parent context.Context, l *durable.ExecutionLeas
 	return x.store.FinishExecutionWithFailure(op, l, r.outcome, detail, r.backoff, r.failure)
 }
 
+// A completed exporter vertex may identify a gateway failure even when
+// the final Solve error only reports a broken pipe.
+func classifyExportFailure(f *workerExportFailure) buildFailureInfo {
+	switch f.kind {
+	case durable.ExportRegistryInternal:
+		return buildFailureInfo{Code: "acr_http_500", Phase: "push", RegistryError: true}
+	case durable.ExportRegistryGateway:
+		return buildFailureInfo{Code: "acr_http_502", Phase: "push", RegistryError: true}
+	case durable.ExportRegistryTimeout:
+		return buildFailureInfo{Code: "acr_http_504", Phase: "push", RegistryError: true}
+	default:
+		return classifyBuildFailure(f.Error())
+	}
+}
+
 func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease, logs *executorLog, prepared func()) (result executionResult) {
 	b := l.Build
 	if b.Push && x.publication == nil {
@@ -762,19 +777,21 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), err: fmt.Errorf("%s export: %s: %w", step.Format, failure.kind, err)}
 		}
 		if hasExportFailure {
+			// Classify before replacing registry diagnostics with a safe retry marker.
+			info := classifyExportFailure(failure)
 			// The exporter reported its terminal error and Build joined the status
 			// stream. Only this generation can write its private attempt tag.
 			attempt, checkErr := x.publication.checkManifestTag(ctx, step.Image)
 			switch {
 			case errors.Is(checkErr, errdefs.ErrNotFound):
-				return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), err: fmt.Errorf("%s export: %s", step.Format, failure.kind)}
+				return executionResult{outcome: durable.ExportRetryOutcome(failure.kind), failure: &info, err: fmt.Errorf("%s export: %s", step.Format, failure.kind)}
 			case checkErr == nil:
 				// A lost response can coexist with a complete manifest. Verify its
 				// format and dependencies through the normal checkpoint below.
 				exporter = map[string]string{exporterImageDigestKey: attempt.Digest}
 				err = nil
 			default:
-				if recordErr := x.store.RecordExportFailure(ctx, l, step.Format, fingerprint, failure.kind); recordErr != nil {
+				if recordErr := x.store.RecordExportFailure(ctx, l, step.Format, fingerprint, failure.kind, &info); recordErr != nil {
 					return executionResult{err: recordErr}
 				}
 				return executionResult{err: err}
