@@ -15,15 +15,16 @@ import (
 type ExecutionOutcome string
 
 const (
-	executionReused       ExecutionOutcome = "direct_reuse"
-	ExecutionSucceeded    ExecutionOutcome = "succeeded"
-	ExecutionFailed       ExecutionOutcome = "failed"
-	ExecutionRetry        ExecutionOutcome = "retry"
-	executionRecovery     ExecutionOutcome = "owner_recovery"
-	ExecutionRegistryWait ExecutionOutcome = "registry_wait"
-	ExecutionInputWait    ExecutionOutcome = "input_wait"
-	ExecutionCanceled     ExecutionOutcome = "canceled"
-	ExecutionUncertain    ExecutionOutcome = "uncertain"
+	ExecutionConversionSkipped ExecutionOutcome = "conversion_skipped"
+	executionReused            ExecutionOutcome = "direct_reuse"
+	ExecutionSucceeded         ExecutionOutcome = "succeeded"
+	ExecutionFailed            ExecutionOutcome = "failed"
+	ExecutionRetry             ExecutionOutcome = "retry"
+	executionRecovery          ExecutionOutcome = "owner_recovery"
+	ExecutionRegistryWait      ExecutionOutcome = "registry_wait"
+	ExecutionInputWait         ExecutionOutcome = "input_wait"
+	ExecutionCanceled          ExecutionOutcome = "canceled"
+	ExecutionUncertain         ExecutionOutcome = "uncertain"
 )
 
 type activeExecution struct {
@@ -330,6 +331,12 @@ func (b *activeExecution) finish(ctx context.Context, tx pgx.Tx, outcome Executi
 		if err != nil {
 			return err
 		}
+	case ExecutionConversionSkipped:
+		if !b.isConversion() || b.stage != "" {
+			return errors.New("only a native conversion can skip before Solve")
+		}
+		state = "succeeded"
+		detail = "Nydus destination already exists"
 	case executionReused:
 		if !b.verifiedReuse || b.stage != "" {
 			return errors.New("missing verified direct receipt")

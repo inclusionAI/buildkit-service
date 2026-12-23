@@ -22,6 +22,12 @@
 | `timeout_seconds`、`retry`、`retry-interval` | 任务超时秒数、额外重试次数和间隔秒数。默认重试 3 次，间隔 10 秒。重试次数为 0 时关闭构建级重试。 |
 | `target`、`no_cache`、`build_arg.NAME` | Dockerfile 阶段、禁用前端缓存和构建参数。不要在构建参数中放入凭据。 |
 
+### Dockerfile heredoc
+
+两种入口都支持将独立的 `RUN cat > /file <<'EOF'` 或 `RUN cat <<'EOF' > /file` 改写为原生 `COPY` heredoc。请使用固定文件路径。命令链、管道、追加重定向和变量路径在改写后可能改变语义。遇到这些不支持的写法，入口会在入队前返回 HTTP 400 并标明原始行号。
+
+建议直接使用 `COPY <<'EOF' /file`，需要设置权限时单独执行 `RUN chmod`。原生 `COPY`、`ADD` 和 `RUN <<EOF` heredoc 保持原样。持久化入口校验原始 Dockerfile，执行器改写工作副本，路由仍使用原上下文的摘要。
+
 ### 选择构建模式
 
 省略 `mode` 即可跟随部署的默认配置。默认配置下，`routed_target` 与请求的镜像地址一致。各模式的 `routingEnabled` 决定是否启用镜像仓库路由。未知模式名返回 HTTP 400。
@@ -47,6 +53,27 @@ buildctlDaemon:
 - `sync=true` 正常等待完成时返回 HTTP 200，仍须检查 `status`。连接断开可能取消未完成任务。需要断线后继续执行时使用异步提交。
 - 同一选项只放在表单中，避免查询参数与表单的优先级差异。持久化入口未配置推送仓库时须显式设置 `push=false`。
 
+## 将已有镜像转换为 Nydus
+
+使用持久化入口的 `POST /v2/conversions` 转换已有镜像，无需上传 ZIP。服务不提供 `/v1/conversions`。如果需要从新的构建上下文同时产出两种格式，在构建接口传入 `image_type=both`。
+
+将 `BASE_URL` 设为不含版本后缀的服务根地址。请将示例替换为允许发布的仓库中的**独立、不可变源标签**。
+
+```bash
+curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" \
+  -H 'Content-Type: application/json' \
+  --data '{"image":"registry.example.com/team/app:v1","image_type":"nydus"}' \
+  "${BASE_URL:?}/v2/conversions"
+```
+
+JSON 请求体上限为 4 KiB，仅接收 `image` 和 `image_type` 两个字段。源镜像必须包含完整仓库地址和显式标签，`image_type` 固定为 `nydus`。不接受 digest 引用、已有 `_nydus_v3` 后缀的源标签、自定义目标或其他构建参数。示例产物为同仓库的 `registry.example.com/team/app:v1_nydus_v3`。服务须开启发布，默认模式须关闭仓库路由。
+
+字段不合法时入口返回 400，仓库或发布目标未获允许时返回 403，请求体过大时返回 413，内容类型不支持时返回 415。默认模式启用了路由时返回 503。
+
+接单后返回 HTTP 202 和构建 ID。轮询 `GET /v2/builds/{id}`，通过 `GET /v2/builds/{id}/logs` 查看日志。执行器在接单后校验 manifest 和镜像配置，每次元数据响应上限为 4 MiB。仅支持单个 OCI 或 Docker 镜像，不支持镜像索引、制品、Nydus 源镜像或带 `ONBUILD` 指令的镜像。新产物带有 `io.akernel.nydus.source-digest` 标签。
+
+目标标签已有有效 manifest 或索引时，任务跳过转换并返回成功。跳过时不会核实目标格式或确认其是否对应当前源摘要。只有仓库明确返回 `MANIFEST_UNKNOWN` 时才允许新建产物。每个版本使用新的源标签，并将对应的目标标签留给该转换任务独占。恢复、并发写入及升级顺序见[持久化构建](distributed-daemon.md)。
+
 ## 查询结果
 
 对启用鉴权的入口，将 `BUILDS_URL` 设为完整的构建集合地址，使用接单返回的 `id` 查询。
@@ -59,6 +86,7 @@ curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" "$BUILDS_URL/$ID/logs?t
 - GET 集合地址列出任务。查询单个任务的 `status`，在 `queued` 和 `running` 时继续轮询。终态为 `succeeded`、`failed` 或 `canceled`。日志可能晚于状态更新。
 - DELETE 任务或 POST 到任务的 `/cancel` 请求取消。此时仓库写入可能已完成。
 - `image` 保留请求地址。单进程入口入队前确定 `routed_target`。持久化入口开启路由时，异步 202 中该字段为空。按 ID 轮询，执行器在首次 Solve 前固定目标，重试沿用该值。
-- 启用镜像查询后，通过 `HEAD /v1/images?image=<编码后的引用>` 检查 manifest。200 表示存在，404 表示缺失，502 表示上游错误。V2 别名仅覆盖构建接口。
+- 使用 `GET /healthz` 检查进程存活。持久化入口通过需鉴权的 `GET /v2/intake-ready` 检查接单状态，也保留 V1 路径。检查通过后，后续提交仍可能被拒绝。返回 503 时，检查响应中是否包含 `X-Buildkit-Admission` 和 `Retry-After`。
+- 持久化入口使用 `HEAD /v2/images?image=<编码后的引用>` 查询镜像标签。两种入口也都支持 `HEAD /v1/images`。200 仅确认存在，可通过响应中的 `Docker-Content-Digest` 核对摘要。已配置的路由返回 404 表示 manifest 缺失，403 表示仓库未获允许，502 表示上游错误。解读 404 前请先确认网关已转发镜像查询路径。
 
 参见[持久化构建](distributed-daemon.md)和[排障指南](observability.md)。

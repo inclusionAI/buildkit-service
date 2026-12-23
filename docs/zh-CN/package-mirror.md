@@ -4,6 +4,8 @@
 
 部署前，在自己的 Helm 配置中替换[默认配置](../../chart/values.yaml)里的 `registry.example.com` 示例地址。使用 [chart/images](../../chart/images/) 中的 Dockerfile 构建所需的 Git 缓存、apt-cacher-ng 和[镜像仓库缓存](../registry-lru.md)镜像。镜像服务默认关闭。部署缓存时设置 `packageMirror.enabled=true`，逐个开启所需仓库的 `mirror.enabled`。独立部署缓存时也需为 Worker 配置相应仓库列表。添加私有仓库时，传入完整的 `registries` 列表，并通过 `packageMirror.imagePullSecrets` 引用拉取镜像所需的 Secret。
 
+Worker 拉取路由和缓存服务部署分别配置。默认的 `buildkitdConfig.usePackageMirrorRegistries=true` 会为选中的镜像服务生成拉取路由，即使 `packageMirror.enabled=false` 也会生效。单独部署缓存时，将 `packageMirror.namespaceOverride` 设为缓存服务所在命名空间。两个 Release 都需要选中的仓库应启用镜像并设置 `mirror.always=true`。如果这些服务不可用，在 Worker 侧设置 `buildkitdConfig.usePackageMirrorRegistries=false`。手工配置的 `buildkitdConfig.registryMirrors` 和 `buildkitdConfig.registryConfigs` 仍会生效。
+
 默认使用单副本，关闭自动扩缩容。部署前按可用磁盘和并发需求调整副本数、缓存上限和卷大小，为临时文件预留空间。
 
 使用 ECR Public 镜像副本时，将 `packageMirror.ecrReuse.acrCache` 设置为私有缓存的 HTTP 主机名和可选端口，不带协议前缀。副本目标使用 `acr/<命名空间>/<仓库>` 格式。仅使用 Docker Hub 映射时无需设置该缓存。

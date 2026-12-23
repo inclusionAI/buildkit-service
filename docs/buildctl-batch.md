@@ -6,6 +6,8 @@ Use the batch CLI when each child directory is a separate build context. The [re
 
 Each child of `contexts/` must contain a Dockerfile and a `metadata.json` such as `{"target":"registry.example.org/team/demo:trial"}`. Replace the target before running. Keep other files inside the corresponding child directory.
 
+Batch preparation rewrites a standalone `RUN cat > /file <<'EOF'` or `RUN cat <<'EOF' > /file` as a native `COPY` heredoc in a temporary context. Use a literal path. Command chains, pipes and append redirects fail preparation with the original line number. To create a file and set permissions, use `COPY <<'EOF' /file` followed by a separate `RUN chmod` instruction.
+
 ```bash
 go run ./cmd/buildctl-batch build --image-dirs ./contexts \
   --addrs "${BUILDKIT_ADDRS:?}" --concurrency 1 --fail-fast

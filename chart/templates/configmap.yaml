@@ -13,7 +13,11 @@ data:
   {{- end }}
   buildkitd.toml: |
     {{- $mirrorNamespace := include "buildkit-service.packageMirror.namespace" . }}
-    {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+    {{- $selectedMirrors := list }}
+    {{- /* Older releases can omit the switch when upgrading with reused values. */}}
+    {{- if ne .Values.buildkitdConfig.usePackageMirrorRegistries false }}
+    {{- $selectedMirrors = include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+    {{- end }}
     {{- range $index, $entry := $selectedMirrors }}
     {{- if not $entry.host }}
     {{- fail (printf "selected registry mirror[%d].host is required" $index) }}

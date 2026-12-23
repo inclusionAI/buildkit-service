@@ -156,6 +156,20 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	if p.Phase == "sending" && (p.ReconcileOnly || !errors.Is(err, errdefs.ErrNotFound)) {
 		return false, nil
 	}
+	if p.Conversion {
+		// A registry HEAD 404 alone cannot authorize a conversion PUT.
+		// Recheck after the attempt, including when recovering a publisher.
+		exists, checkErr := x.publication.conversionDestinationExists(ctx, p.Target)
+		if checkErr != nil {
+			return false, checkErr
+		}
+		if exists {
+			if p.Phase != "selected" {
+				return false, nil
+			}
+			return x.store.SkipConversionPublication(ctx, p)
+		}
+	}
 	writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var armed bool

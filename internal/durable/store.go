@@ -186,16 +186,20 @@ func (s *Store) ReserveUpload(ctx context.Context, r UploadReservation) error {
 	}
 	return s.retryReadOnly(ctx, func(ctx context.Context) error {
 		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-			if err := reserveQueueCapacity(ctx, tx, r); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `INSERT INTO uploads (
-				build_id, state, file_store_id, object_key, reserved_bytes, image, mode, image_type, push, reserved_at, expires_at, file_scope
-			) VALUES ($1, 'staging', $2, $3, $4, $5, $6, $7, $8, now(), now()+$9::interval,$10)`,
-				r.BuildID, r.StoreID, r.ObjectKey, r.ReservedBytes, r.Image, r.Mode, r.ImageType, r.Push, r.ExpiresIn.String(), r.EntryScope)
-			return err
+			return reserveUpload(ctx, tx, r)
 		})
 	})
+}
+
+func reserveUpload(ctx context.Context, tx pgx.Tx, r UploadReservation) error {
+	if err := reserveQueueCapacity(ctx, tx, r); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO uploads (
+				build_id, state, file_store_id, object_key, reserved_bytes, image, mode, image_type, push, reserved_at, expires_at, file_scope
+			) VALUES ($1, 'staging', $2, $3, $4, $5, $6, $7, $8, now(), now()+$9::interval,$10)`,
+		r.BuildID, r.StoreID, r.ObjectKey, r.ReservedBytes, r.Image, r.Mode, r.ImageType, r.Push, r.ExpiresIn.String(), r.EntryScope)
+	return err
 }
 
 // AbandonUpload makes an uncommitted failed request eligible for cleanup now.

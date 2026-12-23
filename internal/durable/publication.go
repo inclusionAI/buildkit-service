@@ -15,6 +15,7 @@ func (s *Store) RecoverMissingPush(ctx context.Context, p ExpiredPush, ended boo
 }
 
 type Publication struct {
+	Conversion                               bool
 	ID, Stage, Source, Target, Digest, Phase string
 	Deadline                                 time.Time
 	ReconcileOnly                            bool
@@ -71,7 +72,7 @@ func (s *Store) NextPublication(ctx context.Context, scope string) (Publication,
 	// A deferred or retired row consumed work. Scan a bounded batch before
 	// letting the executor sleep; the healthy direct path only claims its own ID.
 	for range 32 {
-		p, err := s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown FROM builds WHERE entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
+		p, err := s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds WHERE entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
  ORDER BY next_run_at,id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED`, scope)
 		if !errors.Is(err, ErrNoExecution) || p.ID == "" {
 			return p, err
@@ -83,13 +84,13 @@ func (s *Store) NextPublication(ctx context.Context, scope string) (Publication,
 // PublicationForExecution continues the sealed generation without waiting for a queue scan.
 // The original lease has already been released. Both claim paths reserve the same targets.
 func (s *Store) PublicationForExecution(ctx context.Context, l *ExecutionLease) (Publication, error) {
-	return s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown FROM builds
+	return s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds
  WHERE id=$1 AND execution_generation=$2 AND publishing FOR NO KEY UPDATE`, l.Build.ID, l.Generation)
 }
 
 func (s *Store) claimPublication(ctx context.Context, query string, args ...any) (p Publication, err error) {
 	err = s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly); err != nil {
+		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly, &p.Conversion); err != nil {
 			return err
 		}
 		if p.ReconcileOnly {

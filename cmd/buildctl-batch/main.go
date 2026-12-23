@@ -1809,6 +1809,9 @@ func executeBuild(ctx context.Context, spec buildSpec, addr *buildkitAddr, opts 
 	args := buildCommandArgs(spec, addr)
 
 	cmd := exec.CommandContext(buildCtx, "buildctl", args...)
+	// buildctl delegates spans to buildkitd. A second exporter can time out
+	// during buildctl shutdown after the image has already been pushed.
+	cmd.Env = append(os.Environ(), "OTEL_TRACES_EXPORTER=none")
 	output, outputErr := newBuildOutputCapture()
 	if outputErr != nil {
 		return resultEntry{

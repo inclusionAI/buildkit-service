@@ -37,9 +37,12 @@ def check():
     live = json.loads(docs[limits]["data"]["limits.json"])
     assert live["poolConcurrency"] == 8
     assert live["executorConcurrency"] == live["exportConcurrency"] == 4
-    custom = render("defaultMode=custom", "modes.custom.concurrency=2", "pool=example-pool")
+    custom = render("defaultMode=custom", "modes.custom.concurrency=2", "pool=example-pool",
+                    "executor.publishTagPrefix=release-")
     for role in ("entry", "executor"):
         flags = custom["Deployment", BASE + role]["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert flags.count("--executor-publish-repository=registry.example.com/team") == 1
+        assert flags.count("--executor-publish-tag-prefix=release-") == 1
         assert "--default-mode=custom" in flags
         modes = json.loads(next(f.split("=", 1)[1] for f in flags if f.startswith("--modes-json=")))
         assert modes == {"custom": {"concurrency": 2}}
@@ -109,6 +112,7 @@ def check():
         flags = c["args"]
         if not shard:
             assert f"--max-concurrency={live['poolConcurrency']}" in flags
+            assert not any(f.startswith("--executor-publish-tag-prefix=") for f in flags)
             modes = json.loads(next(x.split("=", 1)[1] for x in flags if x.startswith("--modes-json=")))
             assert "--default-mode=default_mode" in flags
             assert modes == {"default_mode": {"concurrency": live["poolConcurrency"]}}
