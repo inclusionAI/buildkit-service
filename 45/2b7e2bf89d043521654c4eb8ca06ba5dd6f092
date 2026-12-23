@@ -1,0 +1,21 @@
+docs/zh-CN/distributed-daemon.md
+  s_d1fab5f448d2b7::t_01a1414032a93f 25,40-41,46
+docs/distributed-daemon.md
+  s_d1fab5f448d2b7::t_01a1414032a93f 25,40-41,46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "452b7e2bf89d043521654c4eb8ca06ba5dd6f092",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}
