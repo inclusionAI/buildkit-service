@@ -47,7 +47,7 @@ func (s *buildServer) durableConversion(c echo.Context) error {
 	if s.cfg.Executor.repository == "" {
 		return durableHTTPError(c, badInput("push is disabled for this build service"))
 	}
-	if _, _, err := publicationRefs(ensureNydusV3Suffix(image), "durable-check", s.cfg.Executor.repository, s.cfg.Executor.tagPrefix); err != nil {
+	if _, _, err := publicationRefs(ensureNydusV3Suffix(conversionTarget(image)), "durable-check", s.cfg.Executor.repository, s.cfg.Executor.tagPrefix); err != nil {
 		return c.JSON(http.StatusForbidden, map[string]string{"error": "conversion destination not allowed"})
 	}
 	mode, cfg, err := s.modes.resolve("")
@@ -67,7 +67,7 @@ func (s *buildServer) durableConversion(c echo.Context) error {
 	admission := *d.admission
 	admission.UploadTTL = min(admission.UploadTTL, 30*time.Second)
 	rec, _, err := admission.Submit(c.Request().Context(), durable.SubmitRequest{
-		Conversion: true, Image: image, RoutedTarget: image, Mode: mode, ImageType: imageTypeNydus, Push: true,
+		Conversion: true, Image: image, RoutedTarget: conversionTarget(image), Mode: mode, ImageType: imageTypeNydus, Push: true,
 		Zip: archive, ZipBytes: int64(archive.Len()), Options: options,
 	})
 	if err != nil {
@@ -91,7 +91,7 @@ func (x *buildExecutor) prepareConversion(ctx context.Context, l *durable.Execut
 	} else {
 		// A previous Solve may have published the destination but lost its receipt.
 		var exists bool
-		exists, err = x.publication.conversionDestinationExists(ctx, ensureNydusV3Suffix(image))
+		exists, err = x.publication.conversionDestinationExists(ctx, image)
 		if exists {
 			pinned = ""
 		}

@@ -225,9 +225,9 @@ func runDurableExecutor(ctx context.Context, cfg config) error {
 		if e.registryFeedback {
 			x.registryWindow = newRegistryWindow(min(e.concurrency, e.exportConcurrency), time.Now())
 		}
-		if !e.directPush {
-			x.publicationSlots = livelimits.New(e.publicationConcurrency)
-		}
+		// Digest conversions always need a fenced manifest PUT for the subject,
+		// including on deployments that normally push final tags directly.
+		x.publicationSlots = livelimits.New(max(1, e.publicationConcurrency))
 		checker, err := newExecutorPublisher(cfg)
 		if err != nil {
 			return err
@@ -315,7 +315,7 @@ func runDurableExecutor(ctx context.Context, cfg config) error {
 			}
 		}()
 	}
-	if x.publicationSlots != nil {
+	if x.publicationSlots != nil && !e.directPush {
 		// A legacy worker can take six seconds to confirm one completed ref.
 		// Keep registry recovery bounded and allow unrelated attempts to progress.
 		for range min(4, e.concurrency) {
@@ -672,7 +672,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 				}
 			}
 		}()
-		if !b.Push || b.ImageType != imageTypeNydus || b.RoutedTarget != b.Image || hasNydusV3Suffix(b.Image) {
+		if !b.Push || b.ImageType != imageTypeNydus || b.RoutedTarget != conversionTarget(b.Image) || hasNydusV3Suffix(b.Image) {
 			return executionResult{outcome: durable.ExecutionFailed, err: errors.New("invalid stored native conversion")}
 		}
 	} else if _, err := x.routeBuild(ctx, l, input); err != nil {
@@ -689,6 +689,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 	if b.Push && x.cfg.Executor.directPush && l.CompletedOCI && l.OCISource != l.OCITarget {
 		return executionResult{outcome: durable.ExecutionFailed, err: errors.New("unpublished legacy OCI checkpoint: resubmit both formats")}
 	}
+	directPush := x.cfg.Executor.directPush && !(opts.Conversion && strings.Contains(b.Image, "@"))
 	steps := buildStepsForImageType(firstNonEmpty(l.Build.RoutedTarget, b.Image), b.ImageType, b.Push)
 	for _, step := range steps {
 		if l.CompletedOCI && step.Format == imageTypeOCI && b.ImageType == imageTypeBoth {
@@ -709,7 +710,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			}
 			finalImage = target
 			step.Image = attempt
-			if x.cfg.Executor.directPush {
+			if directPush {
 				step.Image = target
 			}
 			if opts.Conversion {
@@ -728,7 +729,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			}
 		}
 		var receipt durable.DirectReceipt
-		if !opts.Conversion && x.cfg.Executor.directPush && b.Push && !opts.NoCache && (b.ImageType == imageTypeOCI || b.ImageType == imageTypeNydus) {
+		if !opts.Conversion && directPush && b.Push && !opts.NoCache && (b.ImageType == imageTypeOCI || b.ImageType == imageTypeNydus) {
 			var done bool
 			receipt, done = x.tryDirect(ctx, l, step.Image)
 			if done {
@@ -768,7 +769,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		if b.Push && x.registryWindow != nil {
 			x.registryWindow.observe(registryEpoch, time.Now(), err == nil, hasExportFailure && durable.RegistryBackoff(failure.kind))
 		}
-		if hasExportFailure && x.cfg.Executor.directPush {
+		if hasExportFailure && directPush {
 			// Registry URLs can carry signed query parameters. Persist only the classification.
 			if durable.RegistryBackoff(failure.kind) {
 				return executionResult{outcome: durable.ExecutionRegistryWait, err: fmt.Errorf("%s export: %s", step.Format, failure.kind)}
@@ -803,16 +804,16 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 			if strings.HasSuffix(err.Error(), `" did not complete successfully: exit code: 4294967295`) {
 				return executionResult{outcome: durable.ExecutionRetry, backoff: backoff, err: err}
 			}
-			if isDeterministicBuildError(err) || (x.cfg.Executor.directPush && b.Push && classifyBuildFailure(err.Error()).Code == "acr_http_429") {
+			if isDeterministicBuildError(err) || (directPush && b.Push && classifyBuildFailure(err.Error()).Code == "acr_http_429") {
 				return executionResult{outcome: durable.ExecutionFailed, err: err}
 			}
 			uncertain := uncertainExecutorSolve(ctx, err, l.Worker.Addr)
-			if uncertain && b.Push && !x.cfg.Executor.directPush {
+			if uncertain && b.Push && !directPush {
 				return executionResult{err: err, uncertain: true}
 			}
 			return executionResult{outcome: durable.ExecutionRetry, backoff: backoff, err: err, uncertain: uncertain}
 		}
-		if b.Push && x.cfg.Executor.directPush {
+		if b.Push && directPush {
 			// An acknowledged exporter result is the receipt. Never compare it to
 			// a mutable tag which another concurrent worker may already have replaced.
 			expected := exporter[exporterImageDigestKey]

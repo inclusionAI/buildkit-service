@@ -41,7 +41,9 @@ If a staged export fails and the private tag lookup is inconclusive, recovery ke
 
 The entry stores a small marker ZIP on the input shard. Before the first Solve, the executor validates the source and saves its manifest digest in PostgreSQL. Retries use that digest and check the destination again. A valid existing destination can turn a retry into a successful skip.
 
-Overlapping conversions of the same normalized source tag in one scope share **one ID** even when `directReuse` is off. Cancellation affects all callers. A submission after completion gets a new ID and checks the registry again.
+Overlapping conversions of the same normalized source reference in one scope share **one ID** even when `directReuse` is off. Cancellation affects all callers. A submission after completion gets a new ID and checks the registry again.
+
+Digest conversions always stage a private attempt, even with direct push enabled. The fenced publisher adds the `subject` to the final manifest. Upgrade every executor before admitting digest requests.
 
 For staged conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
 

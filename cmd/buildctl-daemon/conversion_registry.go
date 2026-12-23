@@ -67,13 +67,13 @@ func (s *buildServer) parseConversion(c echo.Context) (string, error) {
 	// the host before Docker Hub alias resolution, policy checks and dedup.
 	host, rest, qualified := strings.Cut(fields["image"], "/")
 	if !qualified || !strings.Contains(rest, ":") || strings.IndexFunc(host, func(r rune) bool { return r > 127 }) >= 0 {
-		return "", badInput("expected a fully qualified OCI image with an explicit tag")
+		return "", badInput("expected a fully qualified OCI image with a tag or SHA-256 digest")
 	}
-	image, registry, err := normalizeRegistryImageReference(strings.ToLower(host) + "/" + rest)
+	image, registry, err := normalizeConversionReference(strings.ToLower(host) + "/" + rest)
 	if err != nil || hasNydusV3Suffix(image) {
-		return "", badInput("expected a fully qualified OCI image with an explicit tag")
+		return "", badInput("expected a fully qualified OCI image with a tag or SHA-256 digest")
 	}
-	if _, err := reference.ParseNamed(ensureNydusV3Suffix(image)); err != nil {
+	if _, err := reference.ParseNamed(ensureNydusV3Suffix(conversionTarget(image))); err != nil {
 		return "", badInput("invalid Nydus destination tag")
 	}
 	checker, ok := s.images.(*registryImageChecker)
@@ -92,6 +92,9 @@ func writeConversionDockerfile(dir, image, digestValue string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse conversion source: %w", err)
 	}
+	if src, ok := named.(reference.Digested); ok && src.Digest() != d {
+		return "", errors.New("conversion source does not match pinned digest")
+	}
 	canonical, err := reference.WithDigest(named, d)
 	if err != nil {
 		return "", fmt.Errorf("pin conversion source: %w", err)
@@ -106,9 +109,10 @@ func writeConversionDockerfile(dir, image, digestValue string) (string, error) {
 }
 
 type conversionRegistry struct {
-	base, repo, tag string
-	client          *http.Client
-	auth            docker.Authorizer
+	base, repo, identifier string
+	subject                digest.Digest
+	client                 *http.Client
+	auth                   docker.Authorizer
 }
 
 // A wildcard used for credential-free HEAD requests is insufficient for
@@ -125,7 +129,7 @@ func (r *registryImageChecker) allowsConversion(registry string) bool {
 // Recheck the execution role's own registry policy before accessing any
 // metadata. Its credentials and permitted hosts can differ from the entry's.
 func (r *registryImageChecker) conversionRegistry(image string) (*conversionRegistry, error) {
-	normalized, registry, err := normalizeRegistryImageReference(image)
+	normalized, registry, err := normalizeConversionReference(image)
 	if err != nil || normalized != image {
 		return nil, errors.New("invalid conversion image")
 	}
@@ -145,14 +149,20 @@ func (r *registryImageChecker) conversionRegistry(image string) (*conversionRegi
 		scheme = "http"
 	}
 	_, rest, _ := strings.Cut(image, "/")
-	repo, tag, _ := strings.Cut(rest, ":")
-	return &conversionRegistry{base: scheme + "://" + host + "/v2/" + repo + "/", repo: repo, tag: tag, client: client, auth: auth}, nil
+	repo, identifier, pinned := strings.Cut(rest, "@")
+	var subject digest.Digest
+	if !pinned {
+		repo, identifier, _ = strings.Cut(rest, ":")
+	} else {
+		subject = digest.Digest(identifier)
+	}
+	return &conversionRegistry{base: scheme + "://" + host + "/v2/" + repo + "/", repo: repo, identifier: identifier, subject: subject, client: client, auth: auth}, nil
 }
 
-// A successful empty digest means that the sibling already exists.
+// A successful empty digest means the conversion destination already exists.
 func (r *registryImageChecker) conversionSource(ctx context.Context, image string) (string, error) {
 	if hasNydusV3Suffix(image) {
-		return "", errors.New("expected an OCI source tag")
+		return "", errors.New("expected an OCI conversion source")
 	}
 	reg, err := r.conversionRegistry(image)
 	if err != nil {
@@ -161,13 +171,16 @@ func (r *registryImageChecker) conversionSource(ctx context.Context, image strin
 	ctx, cancel := context.WithTimeout(ctx, reg.client.Timeout)
 	defer cancel()
 	ctx = docker.ContextWithAppendPullRepositoryScope(ctx, reg.repo)
-	body, err := reg.get(ctx, "manifests/"+reg.tag)
+	body, err := reg.get(ctx, "manifests/"+reg.identifier)
 	if err != nil {
 		return "", fmt.Errorf("resolve source metadata: read source manifest: %w", err)
 	}
+	if reg.subject != "" && digest.FromBytes(body) != reg.subject {
+		return "", errors.New("conversion source digest mismatch")
+	}
 	var m ocispec.Manifest
 	if json.Unmarshal(body, &m) != nil || m.SchemaVersion != 2 || (m.MediaType != "" && !images.IsManifestType(m.MediaType)) ||
-		m.ArtifactType != "" || m.Subject != nil || m.Layers == nil || !images.IsConfigType(m.Config.MediaType) ||
+		(reg.subject != "" && m.MediaType == "") || m.ArtifactType != "" || m.Subject != nil || m.Layers == nil || !images.IsConfigType(m.Config.MediaType) ||
 		m.Config.Digest.Validate() != nil || m.Config.Size <= 0 || m.Config.Size > conversionMetadataLimit {
 		return "", errors.New("conversion requires a single OCI or Docker image manifest")
 	}
@@ -187,7 +200,7 @@ func (r *registryImageChecker) conversionSource(ctx context.Context, image strin
 	if len(cfg.Config.OnBuild) != 0 {
 		return "", errors.New("cannot convert images with ONBUILD instructions")
 	}
-	exists, err := reg.destinationExists(ctx, ensureNydusV3Suffix(reg.tag))
+	exists, err := reg.destinationExists(ctx)
 	if err != nil || exists {
 		return "", err
 	}
@@ -195,8 +208,8 @@ func (r *registryImageChecker) conversionSource(ctx context.Context, image strin
 }
 
 func (r *registryImageChecker) conversionDestinationExists(ctx context.Context, image string) (bool, error) {
-	if !hasNydusV3Suffix(image) {
-		return false, errors.New("expected a Nydus destination tag")
+	if hasNydusV3Suffix(image) {
+		return false, errors.New("expected an OCI conversion source")
 	}
 	reg, err := r.conversionRegistry(image)
 	if err != nil {
@@ -204,10 +217,11 @@ func (r *registryImageChecker) conversionDestinationExists(ctx context.Context, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, reg.client.Timeout)
 	defer cancel()
-	return reg.destinationExists(docker.ContextWithAppendPullRepositoryScope(ctx, reg.repo), reg.tag)
+	return reg.destinationExists(docker.ContextWithAppendPullRepositoryScope(ctx, reg.repo))
 }
 
-func (r *conversionRegistry) destinationExists(ctx context.Context, tag string) (bool, error) {
+func (r *conversionRegistry) destinationExists(ctx context.Context) (bool, error) {
+	tag := ensureNydusV3Suffix(conversionTag(r.identifier))
 	body, err := r.get(ctx, "manifests/"+tag)
 	if errors.Is(err, errManifestUnknown) {
 		return false, nil
@@ -217,13 +231,19 @@ func (r *conversionRegistry) destinationExists(ctx context.Context, tag string) 
 	}
 	// Never report a successful skip for an ingress error page or an
 	// unrelated JSON object returned with HTTP 200. Existing OCI and Docker
-	// manifests or indexes need not themselves be Nydus to block publication.
+	// manifests or indexes block publication for ordinary tag conversions.
 	var doc struct {
 		ocispec.Manifest
 		Manifests []ocispec.Descriptor `json:"manifests"`
 	}
 	if json.Unmarshal(body, &doc) != nil || doc.SchemaVersion != 2 {
 		return false, errors.New("invalid destination manifest or index")
+	}
+	// Digest conversions require an existing artifact to name this exact
+	// subject. A conflicting tag must neither be overwritten nor count as success.
+	if r.subject != "" && (doc.Subject == nil || doc.Subject.Digest != r.subject ||
+		doc.ArtifactType != nydusReferrerType || !isNydusV5(doc.Manifest)) {
+		return false, errors.New("Nydus destination conflicts with conversion subject")
 	}
 	refs := doc.Manifests
 	if doc.Manifests != nil {

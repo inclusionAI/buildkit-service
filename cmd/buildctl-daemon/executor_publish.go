@@ -146,11 +146,28 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	if err != nil {
 		return false, err
 	}
+	// Keep the original attempt digest as the database fence. The bytes
+	// actually sent and reconciled include the source descriptor.
+	var conversion *conversionPromotion
+	published := expected
+	if p.Conversion {
+		if p.Stage != imageTypeNydus || p.Target != ensureNydusV3Suffix(conversionTarget(p.Image)) {
+			return false, errors.New("invalid conversion subject or target")
+		}
+		conversion = &conversionPromotion{image: p.Image}
+		if strings.Contains(p.Image, "@") {
+			conversion.referrer, err = x.publication.referrerManifest(ctx, p.Image, expected)
+			if err != nil {
+				return false, err
+			}
+			published = digest.FromBytes(conversion.referrer)
+		}
+	}
 	current, err := x.publication.checkManifestTag(ctx, p.Target)
 	if err != nil && !errors.Is(err, errdefs.ErrNotFound) {
 		return false, err
 	}
-	if err == nil && current.Digest == p.Digest {
+	if err == nil && current.Digest == published.String() {
 		return x.store.AdvancePublication(ctx, p, true)
 	}
 	if p.Phase == "sending" && (p.ReconcileOnly || !errors.Is(err, errdefs.ErrNotFound)) {
@@ -159,7 +176,7 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	if p.Conversion {
 		// A registry HEAD 404 alone cannot authorize a conversion PUT.
 		// Recheck after the attempt, including when recovering a publisher.
-		exists, checkErr := x.publication.conversionDestinationExists(ctx, p.Target)
+		exists, checkErr := x.publication.conversionDestinationExists(ctx, p.Image)
 		if checkErr != nil {
 			return false, checkErr
 		}
@@ -178,7 +195,7 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var armed bool
-	err = x.publication.promoteManifest(writeCtx, src, dst, expected, p.Conversion, func(requestCtx context.Context) (bool, error) {
+	err = x.publication.promoteManifest(writeCtx, src, dst, expected, conversion, func(requestCtx context.Context) (bool, error) {
 		var armErr error
 		armed, armErr = x.store.AdvancePublication(requestCtx, p, false)
 		return armed, armErr

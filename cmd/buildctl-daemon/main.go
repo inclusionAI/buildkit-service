@@ -837,20 +837,28 @@ func (e *registryNotAllowedError) Error() string {
 
 var errRegistryCheckBusy = errors.New("too many concurrent registry checks")
 
-func normalizeRegistryImageReference(image string) (string, string, error) {
+func parseQualifiedRegistryImage(image string) (reference.Named, error) {
 	trimmed := strings.TrimSpace(image)
 	firstSlash := strings.IndexByte(trimmed, '/')
 	if firstSlash <= 0 {
-		return "", "", &invalidImageReferenceError{image: image, err: errors.New("a fully qualified registry/repository reference is required")}
+		return nil, &invalidImageReferenceError{image: image, err: errors.New("a fully qualified registry/repository reference is required")}
 	}
 	registry := trimmed[:firstSlash]
 	if !strings.ContainsAny(registry, ".:") && registry != "localhost" {
-		return "", "", &invalidImageReferenceError{image: image, err: errors.New("a fully qualified registry hostname is required")}
+		return nil, &invalidImageReferenceError{image: image, err: errors.New("a fully qualified registry hostname is required")}
 	}
 
 	named, err := reference.ParseNormalizedNamed(trimmed)
 	if err != nil {
-		return "", "", &invalidImageReferenceError{image: image, err: err}
+		return nil, &invalidImageReferenceError{image: image, err: err}
+	}
+	return named, nil
+}
+
+func normalizeRegistryImageReference(image string) (string, string, error) {
+	named, err := parseQualifiedRegistryImage(image)
+	if err != nil {
+		return "", "", err
 	}
 	if _, ok := named.(reference.Digested); ok {
 		return "", "", &invalidImageReferenceError{image: image, err: errors.New("digest references are not supported")}

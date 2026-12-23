@@ -68,13 +68,15 @@ curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" \
   "${BASE_URL:?}/v2/conversions"
 ```
 
-The JSON body is limited to 4 KiB and accepts exactly `image` and `image_type`. Use a fully qualified source with an explicit tag and `image_type` set to `nydus`. Digest references, existing `_nydus_v3` source tags, custom destinations and build options are rejected. The example produces `registry.example.com/team/app:v1_nydus_v3` in the same repository. Publication must be enabled and the default mode must have routing disabled.
+The JSON body is limited to 4 KiB and accepts exactly `image` and `image_type`. Use a fully qualified source with an explicit tag or SHA-256 digest and `image_type` set to `nydus`. Combined tag and digest references, existing `_nydus_v3` source tags, custom destinations and build options are rejected. The example produces `registry.example.com/team/app:v1_nydus_v3` in the same repository. Publication must be enabled and the default mode must have routing disabled.
+
+For a digest input, submit `registry.example.com/team/app@sha256:<64 hex digits>`. The executor verifies the source manifest bytes and publishes a RAFS v5 image under `sha256-<64 hex digits>_nydus_v3` in the same repository. The tag must satisfy the publication policy. The output uses `artifactType=application/vnd.akernel.nydus.v1` and identifies the original manifest as its `subject`. Consumers discover it through the OCI 1.1 Referrers API. An existing target with a conflicting format or subject fails conversion and remains untouched.
 
 The entry rejects invalid fields with 400, disallowed registry or destination policies with 403, oversized bodies with 413 and unsupported content types with 415. A routed default mode returns 503.
 
 HTTP 202 returns a build ID. Poll `GET /v2/builds/{id}` and read `GET /v2/builds/{id}/logs`. The executor checks the manifest and image configuration after acceptance, with a 4 MiB limit per metadata response. It requires one OCI or Docker image and rejects indexes, artifacts, Nydus sources and images with `ONBUILD` instructions. A new output carries the label `io.akernel.nydus.source-digest`.
 
-A valid manifest or index already present at the destination counts as a successful skip. A skip does not verify the image format or match the current source digest. Only an explicit registry `MANIFEST_UNKNOWN` allows a new output. Use a fresh source tag for each version and reserve its matching destination for this conversion. See [durable execution](distributed-daemon.md) for recovery, concurrent writers and rollout order.
+For tag inputs, a valid manifest or index already present at the destination counts as a successful skip. A skip does not verify the image format or match the current source digest. Only an explicit registry `MANIFEST_UNKNOWN` allows a new output. Use a fresh source tag for each version and reserve its matching destination for this conversion. See [durable execution](distributed-daemon.md) for recovery, concurrent writers and rollout order.
 
 ## Track the result
 
