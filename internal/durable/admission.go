@@ -21,7 +21,7 @@ var ErrBuildDeadlineTooLong = errors.New("timeout_seconds exceeds the configured
 
 // SubmitRequest combines the input stream and the options fixed at admission.
 type SubmitRequest struct {
-	Conversion    bool // Coalesce in-flight native conversions in this entry scope.
+	ConversionKey string // Registry API host and source reference, independent of entry scope.
 	SyncWaitToken string
 	SyncWaitTTL   time.Duration
 	Image         string
@@ -107,8 +107,8 @@ func (a *Admission) Submit(ctx context.Context, req SubmitRequest) (*BuildRecord
 	}
 	var err error
 	var existing *BuildRecord
-	if req.Conversion {
-		existing, err = a.Store.reserveConversion(reserveCtx, &reservation)
+	if req.ConversionKey != "" {
+		existing, err = a.Store.reserveConversion(reserveCtx, &reservation, req.ConversionKey)
 		key = reservation.ObjectKey
 	} else {
 		err = a.Store.ReserveUpload(reserveCtx, reservation)

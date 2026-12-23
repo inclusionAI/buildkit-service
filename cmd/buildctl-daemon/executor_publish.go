@@ -97,22 +97,32 @@ func (x *buildExecutor) acquirePublicationSlot(ctx context.Context) error {
 	return x.publicationSlots.Acquire(ctx)
 }
 
+func (x *buildExecutor) publishNext(ctx context.Context, s *durable.Store) (durable.Publication, bool, error) {
+	if err := x.beginWork(); err != nil {
+		return durable.Publication{}, false, err
+	}
+	defer x.active.Add(-1)
+	p, err := s.NextPublication(ctx, x.cfg.DurableScope)
+	if err != nil {
+		return p, false, err
+	}
+	until := p.Deadline
+	if p.ReconcileOnly {
+		until = time.Now().Add(x.cfg.RegistryTimeout)
+	}
+	op, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	if err = x.acquirePublicationSlot(op); err != nil {
+		return p, false, err
+	}
+	defer x.publicationSlots.Release()
+	verified, err := x.publishOutput(op, p)
+	return p, verified, err
+}
+
 func (x *buildExecutor) publishLoop(ctx context.Context, s *durable.Store) {
 	for ctx.Err() == nil {
-		p, err := s.NextPublication(ctx, x.cfg.DurableScope)
-		var verified bool
-		if err == nil {
-			until := p.Deadline
-			if p.ReconcileOnly {
-				until = time.Now().Add(x.cfg.RegistryTimeout)
-			}
-			op, cancel := context.WithDeadline(ctx, until)
-			if err = x.acquirePublicationSlot(op); err == nil {
-				verified, err = x.publishOutput(op, p)
-				x.publicationSlots.Release()
-			}
-			cancel()
-		}
+		p, verified, err := x.publishNext(ctx, s)
 		if verified && err == nil {
 			continue
 		}
@@ -137,6 +147,9 @@ func (x *buildExecutor) publishOutput(ctx context.Context, p durable.Publication
 	repo := reference.TrimNamed(dst).String()
 	if reference.TrimNamed(src).String() != repo || !allowsRepository(x.cfg.Executor.repository, repo) {
 		return false, errors.New("publication repository mismatch")
+	}
+	if _, pinned := dst.(reference.Digested); pinned && p.Conversion {
+		return x.publishReferrer(ctx, p)
 	}
 	tag, ok := dst.(reference.Tagged)
 	if !ok || strings.HasPrefix(tag.Tag(), "durable-") || !strings.HasPrefix(tag.Tag(), x.cfg.Executor.tagPrefix) {
@@ -252,12 +265,21 @@ func (x *buildExecutor) recoverAttempts(ctx context.Context, store *durable.Stor
 }
 
 func (x *buildExecutor) recoverAttempt(ctx context.Context, s *durable.Store, runner *realBuildRunner) error {
+	if err := x.beginWork(); err != nil {
+		return err
+	}
+	defer x.active.Add(-1)
 	p, err := s.ExpiredPush(ctx, x.cfg.DurableScope)
 	if err != nil {
 		return err
 	}
-	step := buildStepsForImageType(p.Image, p.Stage, true)[0]
-	src, dst, err := publicationRefs(step.Image, p.Ref, x.cfg.Executor.repository, x.cfg.Executor.tagPrefix)
+	var src, dst string
+	if p.Stage == imageTypeNydus && strings.Contains(p.Image, "@") {
+		src, dst, err = x.cfg.Executor.conversionRefs(p.Image, p.Ref)
+	} else {
+		step := buildStepsForImageType(p.Image, p.Stage, true)[0]
+		src, dst, err = publicationRefs(step.Image, p.Ref, x.cfg.Executor.repository, x.cfg.Executor.tagPrefix)
+	}
 	if err != nil {
 		return err
 	}

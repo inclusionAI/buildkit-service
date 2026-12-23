@@ -240,10 +240,20 @@ func TestPublicationAnyRepository(t *testing.T) {
 type conversionPublicationStore struct {
 	directPublicationTestStore
 	arms, skips int
+	denial      durable.BuildFailureInfo
+}
+
+func (s *conversionPublicationStore) RejectReferrer(ctx context.Context, p durable.Publication, detail string, info durable.BuildFailureInfo) error {
+	s.denial = info
+	s.pending = nil
+	return nil
 }
 
 func (s *conversionPublicationStore) AdvancePublication(ctx context.Context, p durable.Publication, verified bool) (bool, error) {
 	if !verified {
+		if p.Phase == "selected" && len(s.pending) > 0 {
+			s.pending[0].Referrer = p.Referrer
+		}
 		s.arms++
 	}
 	return s.directPublicationTestStore.AdvancePublication(ctx, p, verified)
@@ -251,6 +261,10 @@ func (s *conversionPublicationStore) AdvancePublication(ctx context.Context, p d
 
 func (s *conversionPublicationStore) SkipConversionPublication(_ context.Context, p durable.Publication) (bool, error) {
 	s.skips++
+	if p.Phase == "sending" && p.Referrer != "" {
+		s.pending = nil
+		return true, nil
+	}
 	return p.Phase == "selected", nil
 }
 

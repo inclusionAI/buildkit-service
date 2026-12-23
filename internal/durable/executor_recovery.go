@@ -20,11 +20,16 @@ const leaseCandidatesBase = `SELECT id,lease_until FROM builds WHERE entry_scope
  AND execution_owner IS NOT NULL AND lease_until<=$4`
 
 const leaseCandidatesOrder = ` ORDER BY lease_until,id LIMIT $3 FOR NO KEY UPDATE SKIP LOCKED`
-const directLeaseCandidatesSQL = leaseCandidatesBase + leaseCandidatesOrder
 
-const reapLeaseCandidatesSQL = leaseCandidatesBase + `
- AND NOT (push AND deadline_at>$4 AND cancel_requested_at IS NULL
- AND EXISTS(SELECT 1 FROM execution_solves e WHERE e.build_id=builds.id AND e.generation=builds.execution_generation AND e.finished_at IS NULL))` + leaseCandidatesOrder
+// Digest conversions always stage a private output, including on direct
+// executors. The reaper and ExpiredPush must agree on who owns recovery.
+const digestConversionSQL = `(options @> '{"conversion":true}' AND strpos(image,'@')>0)`
+const directLeaseCandidatesSQL = leaseCandidatesBase + `
+ AND NOT (` + digestConversionSQL + ` AND ` + recoverablePushSQL + `)` + leaseCandidatesOrder
+
+const reapLeaseCandidatesSQL = leaseCandidatesBase + ` AND NOT (` + recoverablePushSQL + `)` + leaseCandidatesOrder
+const recoverablePushSQL = `push AND deadline_at>$4 AND cancel_requested_at IS NULL
+ AND EXISTS(SELECT 1 FROM execution_solves e WHERE e.build_id=builds.id AND e.generation=builds.execution_generation AND e.finished_at IS NULL)`
 
 const reapDeadlineCandidatesSQL = `SELECT id,deadline_at FROM builds WHERE entry_scope=$1 AND (NOT push OR $2) AND NOT publishing
  AND execution_owner IS NULL AND state='queued' AND deadline_at<=$4
@@ -67,8 +72,7 @@ func (s *Store) ReapExecutions(ctx context.Context, scope string, limit int) (in
 		}
 		leaseSQL := reapLeaseCandidatesSQL
 		if s.directPush {
-			// No private manifest exists to probe. Requeue under the normal
-			// attempt budget and retain suspect capacity until Worker evidence.
+			// Ordinary direct pushes have no private manifest to probe.
 			leaseSQL = directLeaseCandidatesSQL
 		}
 		lease, err := collect(leaseSQL, true, scope, s.publish, limit, cutoff)

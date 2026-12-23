@@ -68,13 +68,15 @@ curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" \
   "${BASE_URL:?}/v2/conversions"
 ```
 
-JSON 请求体上限为 4 KiB，仅接收 `image` 和 `image_type` 两个字段。源镜像必须包含完整仓库地址和显式标签，`image_type` 固定为 `nydus`。不接受 digest 引用、已有 `_nydus_v3` 后缀的源标签、自定义目标或其他构建参数。示例产物为同仓库的 `registry.example.com/team/app:v1_nydus_v3`。服务须开启发布，默认模式须关闭仓库路由。
+JSON 请求体上限为 4 KiB，仅接收 `image` 和 `image_type` 两个字段。源镜像必须包含完整仓库地址和显式标签或 SHA-256 摘要，`image_type` 固定为 `nydus`。不接受同时带标签和摘要的引用、已有 `_nydus_v3` 后缀的源标签、自定义目标或其他构建参数。示例产物为同仓库的 `registry.example.com/team/app:v1_nydus_v3`。服务须开启发布，默认模式须关闭仓库路由。
 
-字段不合法时入口返回 400，仓库或发布目标未获允许时返回 403，请求体过大时返回 413，内容类型不支持时返回 415。默认模式启用了路由时返回 503。
+按摘要转换时，提交 `registry.example.com/team/app@sha256:<64 位十六进制值>`。执行器校验源 manifest，按内容摘要向同仓库发布无标签的 RAFS v5 manifest。产物的 `subject` 指向源 manifest，`artifactType` 为 `application/vnd.akernel.nydus.v1`。仓库需原生支持 OCI 1.1 Referrers API。找到首个通过校验的匹配产物即可复用，即使它由其他转换任务发布。查询不完整或所有 Nydus 候选均无效时停止发布。
 
-接单后返回 HTTP 202 和构建 ID。轮询 `GET /v2/builds/{id}`，通过 `GET /v2/builds/{id}/logs` 查看日志。执行器在接单后校验 manifest 和镜像配置，每次元数据响应上限为 4 MiB。仅支持单个 OCI 或 Docker 镜像，不支持镜像索引、制品、Nydus 源镜像或带 `ONBUILD` 指令的镜像。新产物带有 `io.akernel.nydus.source-digest` 标签。
+字段不合法时入口返回 400，仓库或发布目标未获允许时返回 403，请求体过大时返回 413，内容类型不支持时返回 415。默认模式启用了路由时返回 503。 旧任务过期后，即使原作用域离线，新请求也能结束旧任务并重新接单。若仍有 PUT 等待确认，截止时间后最多 45 秒内的新请求会收到带 `Retry-After` 的 503 响应。
 
-目标标签已有有效 manifest 或索引时，任务跳过转换并返回成功。跳过时不会核实目标格式或确认其是否对应当前源摘要。只有仓库明确返回 `MANIFEST_UNKNOWN` 时才允许新建产物。每个版本使用新的源标签，并将对应的目标标签留给该转换任务独占。恢复、并发写入及升级顺序见[持久化构建](distributed-daemon.md)。
+新任务和当前作用域内的重复请求返回 HTTP 202 和构建 ID。如果相同转换已在其他作用域执行，则返回 HTTP 202 和 `{"accepted":true}`，不返回构建 ID。拿到 ID 后可轮询 `GET /v2/builds/{id}`，通过 `GET /v2/builds/{id}/logs` 查看日志。执行器在接单后校验 manifest 和镜像配置，每次元数据响应上限为 4 MiB。仅支持单个 OCI 或 Docker 镜像，不支持镜像索引、制品、Nydus 源镜像或带 `ONBUILD` 指令的镜像。新产物带有 `io.akernel.nydus.source-digest` 标签。
+
+按标签提交时，目标标签已有有效 manifest 或索引时，任务跳过转换并返回成功。跳过时不会核实目标格式或确认其是否对应当前源摘要。只有仓库明确返回 `MANIFEST_UNKNOWN` 时才允许新建产物。每个版本使用新的源标签，并将对应的目标标签留给该转换任务独占。恢复、并发写入及升级顺序见[持久化构建](distributed-daemon.md)。
 
 ## 查询结果
 

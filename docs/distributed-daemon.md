@@ -41,9 +41,13 @@ If a staged export fails and the private tag lookup is inconclusive, recovery ke
 
 The entry stores a small marker ZIP on the input shard. Before the first Solve, the executor validates the source and saves its manifest digest in PostgreSQL. Retries use that digest and check the destination again. A valid existing destination can turn a retry into a successful skip.
 
-Overlapping conversions of the same normalized source tag in one scope share **one ID** even when `directReuse` is off. Cancellation affects all callers. A submission after completion gets a new ID and checks the registry again.
+Entries sharing PostgreSQL admit one active conversion per registry API host, repository and source tag or digest. An explicit default port and an omitted port share a key after authorization. A tag and a digest use separate keys. This works even when `directReuse` is off. Authorization and build visibility remain scoped. The owning scope receives the same ID for concurrent requests. Other scopes receive HTTP 202 without that ID. Cancellation by the owner affects all callers. After completion a new request checks the registry again.
 
-For staged conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
+Digest conversions use a private `durable-*` attempt even with direct push enabled. The repository policy applies to the source and `publishTagPrefix` is checked against `sha256-<hex>` without creating a final tag. The executor checks Referrers again before publication and saves the final digest with the job before sending. A lost receipt can be verified after the private attempt expires. A definitive denial of the first write fails the job. An uncertain write can be reconciled until 45 seconds after the deadline.
+
+Drain existing conversions and upgrade all entries and executors before resuming submissions. Conversion jobs use the admission key through publication and take no separate publication target lock. Ordinary staged builds keep their target reservations. Late writes, external writers or stale indexes can produce multiple Nydus digests for one subject. Any verified match satisfies the conversion, including during recovery.
+
+For staged tag conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
 
 ## Reuse and cancellation
 
