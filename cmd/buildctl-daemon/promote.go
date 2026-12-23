@@ -52,7 +52,7 @@ func (s *buildServer) handlePromoteImage(c echo.Context) error {
 	if !ok {
 		return c.NoContent(http.StatusServiceUnavailable)
 	}
-	err = r.promoteManifest(c.Request().Context(), src, dst, expected, nil, nil)
+	err = r.promoteManifest(c.Request().Context(), src, dst, expected, false, nil)
 	var denied *registryNotAllowedError
 	switch {
 	case errors.Is(err, errPublicationConflict):
@@ -78,15 +78,7 @@ func (send publicationTransport) RoundTrip(req *http.Request) (*http.Response, e
 
 var errPublicationNotOwned = errors.New("publication lease not granted")
 
-// A conversion may only create its destination. A digest source also
-// needs a final manifest carrying the original OCI subject.
-type conversionPromotion struct {
-	image    string
-	referrer []byte
-}
-
-func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, conversion *conversionPromotion, authorize func(context.Context) (bool, error)) error {
-	createOnly := conversion != nil
+func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst reference.Named, expected digest.Digest, createOnly bool, authorize func(context.Context) (bool, error)) error {
 	checker := *r
 	if createOnly && authorize == nil {
 		return errPublicationNotOwned
@@ -116,7 +108,7 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 				if !targetMissing.Load() {
 					return errPublicationConflict
 				}
-				exists, err := r.conversionDestinationExists(ctx, conversion.image)
+				exists, err := r.conversionDestinationExists(ctx, dst.String())
 				if err != nil {
 					return err
 				}
@@ -184,11 +176,6 @@ func (r *registryImageChecker) promoteManifest(ctx context.Context, src, dst ref
 		}
 		if int64(len(raw)) != desc.Size || digest.FromBytes(raw) != expected {
 			return errPublicationConflict
-		}
-		if conversion != nil && conversion.referrer != nil {
-			raw = conversion.referrer
-			expected = digest.FromBytes(raw)
-			desc = ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: expected, Size: int64(len(raw))}
 		}
 		pusher, err := resolver.Pusher(ctx, dst.String())
 		if err != nil {

@@ -672,7 +672,7 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 				}
 			}
 		}()
-		if !b.Push || b.ImageType != imageTypeNydus || b.RoutedTarget != conversionTarget(b.Image) || hasNydusV3Suffix(b.Image) {
+		if !b.Push || b.ImageType != imageTypeNydus || b.RoutedTarget != b.Image || hasNydusV3Suffix(b.Image) {
 			return executionResult{outcome: durable.ExecutionFailed, err: errors.New("invalid stored native conversion")}
 		}
 	} else if _, err := x.routeBuild(ctx, l, input); err != nil {
@@ -697,7 +697,12 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 		}
 		finalImage := step.Image
 		if b.Push {
-			attempt, target, err := publicationRefs(step.Image, l.SolveRef(step.Format), x.cfg.Executor.repository, x.cfg.Executor.tagPrefix)
+			var attempt, target string
+			if opts.Conversion {
+				attempt, target, err = x.cfg.Executor.conversionRefs(b.Image, l.SolveRef(step.Format))
+			} else {
+				attempt, target, err = publicationRefs(step.Image, l.SolveRef(step.Format), x.cfg.Executor.repository, x.cfg.Executor.tagPrefix)
+			}
 			if err != nil {
 				return executionResult{outcome: durable.ExecutionFailed, err: err}
 			}

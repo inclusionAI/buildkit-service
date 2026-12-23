@@ -43,9 +43,9 @@ The entry stores a small marker ZIP on the input shard. Before the first Solve, 
 
 Overlapping conversions of the same normalized source reference in one scope share **one ID** even when `directReuse` is off. Cancellation affects all callers. A submission after completion gets a new ID and checks the registry again.
 
-Digest conversions always stage a private attempt, even with direct push enabled. The fenced publisher adds the `subject` to the final manifest. Upgrade every executor before admitting digest requests.
+Digest conversions use a private `durable-*` attempt even with direct push enabled. The repository policy applies to the source and `publishTagPrefix` is checked against `sha256-<hex>` without creating a final tag. The publisher reserves the full `repository@digest` in PostgreSQL across scopes, rechecks Referrers and keeps the reservation until the result is discoverable. Use one shared database for all writers to a repository. Independent databases and external publishers cannot coordinate through the registry alone. Upgrade all executors before admitting digest conversions.
 
-For staged conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
+For staged tag conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
 
 ## Reuse and cancellation
 

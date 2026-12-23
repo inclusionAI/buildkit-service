@@ -76,11 +76,16 @@ func TestConversionCommitWarningRejectsFirstAndDuplicate(t *testing.T) {
 }
 
 func TestConversionReservationAcrossEntries(t *testing.T) {
+	const repo = "registry.example.org/team/test"
+	t.Run("tag", func(t *testing.T) { testConversionReservation(t, repo+":v1") })
+	t.Run("digest", func(t *testing.T) { testConversionReservation(t, repo+"@"+digest.FromString("source").String()) })
+}
+
+func testConversionReservation(t *testing.T, image string) {
 	a, _ := openAdmission(t)
 	a.MaxQueuedBuilds, a.MaxQueuedBytes = 1, 256
 	b := *a
 	b.Store = openTestStore(t, a.Store.pool.Config().ConnConfig.ConnString())
-	const image = "registry.example.org/team/test:v1"
 	type reply struct {
 		rec *BuildRecord
 		err error
@@ -272,5 +277,63 @@ func TestConversionPublicationDoesNotOverwrite(t *testing.T) {
 				t.Fatal("stale publisher allowed", err)
 			}
 		})
+	}
+}
+
+// Separate scopes can each run a solve, but the registry has one referrer
+// namespace. A lost PUT response must not release the subject to another job.
+func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
+	ctx := t.Context()
+	a, _ := openAdmission(t)
+	store := a.Store
+	store.EnableDirectPushExecution()
+	registerExecutors(t, store, 1, executorWorker("w", "n", 1, 1))
+	image := "registry.example.org/team/test@" + digest.FromString("source").String()
+	build := func(scope string) *ExecutionLease {
+		t.Helper()
+		entry := *a
+		entry.EntryScope = scope
+		rec, _, err := entry.Submit(ctx, nativeRequest(image))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := claimExecutor(t, store, scope, rec.ID, "owner", "w")
+		if err = store.PinConversionSource(ctx, l, strings.Split(image, "@")[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err = store.StartSolve(ctx, l, "nydus"); err != nil {
+			t.Fatal(err)
+		}
+		out := Publication{Stage: "nydus", Source: l.SolveRef("nydus"), Target: image, Digest: digest.FromString(scope).String()}
+		if err = store.SealOutput(ctx, l, out); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	first, second := build("first"), build("second")
+	p, err := store.PublicationForExecution(ctx, first)
+	if err != nil || p.Target != image {
+		t.Fatal(p, err)
+	}
+	if ok, err := store.AdvancePublication(ctx, p, false); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := store.PublicationForExecution(ctx, second); !errors.Is(err, ErrNoExecution) {
+		t.Fatalf("second writer: %v", err)
+	}
+	execSQL(t, store, "UPDATE builds SET next_run_at=now() WHERE id=$1", p.ID)
+	p, err = store.NextPublication(ctx, "first")
+	if err != nil || p.Phase != "sending" || p.Target != image {
+		t.Fatal(p, err)
+	}
+	if ok, err := store.AdvancePublication(ctx, p, true); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	q, err := store.PublicationForExecution(ctx, second)
+	if err != nil || q.Target != image {
+		t.Fatal(q, err)
+	}
+	if ok, err := store.SkipConversionPublication(ctx, q); err != nil || !ok {
+		t.Fatal(ok, err)
 	}
 }

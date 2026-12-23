@@ -70,7 +70,7 @@ curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" \
 
 JSON 请求体上限为 4 KiB，仅接收 `image` 和 `image_type` 两个字段。源镜像必须包含完整仓库地址和显式标签或 SHA-256 摘要，`image_type` 固定为 `nydus`。不接受同时带标签和摘要的引用、已有 `_nydus_v3` 后缀的源标签、自定义目标或其他构建参数。示例产物为同仓库的 `registry.example.com/team/app:v1_nydus_v3`。服务须开启发布，默认模式须关闭仓库路由。
 
-按摘要转换时，提交 `registry.example.com/team/app@sha256:<64 位十六进制值>`。执行器校验源 manifest 的内容摘要，并将 RAFS v5 产物发布到同仓库的 `sha256-<64 位十六进制值>_nydus_v3`。该标签须符合发布策略。产物的 `artifactType` 为 `application/vnd.akernel.nydus.v1`，`subject` 指向源 manifest。消费端通过 OCI 1.1 Referrers API 查询关联。已有目标的格式或源摘要不匹配时，转换失败并保留原目标。
+按摘要转换时，提交 `registry.example.com/team/app@sha256:<64 位十六进制值>`。执行器校验源 manifest，按内容摘要向同仓库发布无标签的 RAFS v5 manifest。产物的 `subject` 指向源 manifest，`artifactType` 为 `application/vnd.akernel.nydus.v1`。仓库需原生支持 OCI 1.1 Referrers API。已有匹配产物通过校验时跳过转换。查询不完整、候选产物无效或存在多个不同的 Nydus 候选时停止发布。
 
 字段不合法时入口返回 400，仓库或发布目标未获允许时返回 403，请求体过大时返回 413，内容类型不支持时返回 415。默认模式启用了路由时返回 503。
 

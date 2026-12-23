@@ -57,7 +57,7 @@ func TestParseConversionRequest(t *testing.T) {
 		{"trailing input", media, valid + "{}", 400},
 		{"missing registry", media, source("app:tag"), 400},
 		{"port without tag", media, source("registry.example.com:5000/team/app"), 400},
-		{"tag and digest", media, source(image + "@" + fakeImageDigest), 400},
+		{"digest", media, source(image + "@" + fakeImageDigest), 400},
 		{"nydus source", media, source(image + "_nydus_v3"), 400},
 		{"destination overflow", media, source(image + strings.Repeat("a", 120)), 400},
 		{"registry disallowed", media, source("other.example.com/team/app:v1"), 403},
@@ -239,7 +239,7 @@ func TestConversionDestinationGuard(t *testing.T) {
 			host := strings.TrimPrefix(reg.URL, "http://")
 			checker := newTestRegistryImageChecker(host, time.Second, t.TempDir())
 			image := host + "/team/app:v1"
-			exists, err := checker.conversionDestinationExists(t.Context(), image)
+			exists, err := checker.conversionDestinationExists(t.Context(), ensureNydusV3Suffix(image))
 			if exists != tc.exists || (err != nil) != tc.wantErr {
 				t.Fatalf("exists %t, err=%v", exists, err)
 			}
@@ -348,7 +348,7 @@ func TestConversionRegistryBearerHostPolicy(t *testing.T) {
 	}
 	checker.transport = tokens.Client().Transport
 	checker.hostRules[host]["*"] = struct{}{}
-	target := host + "/team/app:v1"
+	target := host + "/team/app:v1_nydus_v3"
 	if _, err := checker.conversionDestinationExists(t.Context(), target); err == nil || tokenHits.Load() != 0 {
 		t.Fatal("wildcard admitted cross-host authentication")
 	}

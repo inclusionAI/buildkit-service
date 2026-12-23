@@ -335,7 +335,7 @@ func TestConversionPublicationChecksBeforePUT(t *testing.T) {
 			defer reg.Close()
 			host := strings.TrimPrefix(reg.URL, "http://")
 			repo := host + "/team/app"
-			p := durable.Publication{ID: "build", Image: repo + ":app", Conversion: true, Stage: "nydus", Phase: "selected", Source: repo + ":durable-nydus", Target: repo + ":" + target, Digest: want}
+			p := durable.Publication{ID: "build", Conversion: true, Stage: "nydus", Phase: "selected", Source: repo + ":durable-nydus", Target: repo + ":" + target, Digest: want}
 			if tc.sending {
 				p.Phase = "sending"
 			}

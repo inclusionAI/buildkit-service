@@ -3,6 +3,7 @@ package durable
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,6 @@ func (s *Store) RecoverMissingPush(ctx context.Context, p ExpiredPush, ended boo
 
 type Publication struct {
 	Conversion                               bool
-	Image                                    string
 	ID, Stage, Source, Target, Digest, Phase string
 	Deadline                                 time.Time
 	ReconcileOnly                            bool
@@ -30,9 +30,13 @@ func (s *Store) SealOutput(ctx context.Context, l *ExecutionLease, p Publication
 		if err != nil {
 			return err
 		}
-		// Digest conversions have an immutable source and a separate routed
-		// tag. Their final manifest must pass through the fenced publisher.
-		if s.directPush && !(b.isConversion() && l.Build.Image != l.Build.RoutedTarget) {
+		// Digest conversions reserve the source reference across scopes until
+		// the untagged result is visible through the registry referrers API.
+		pinned := b.isConversion() && strings.Contains(l.Build.Image, "@")
+		if pinned && (p.Stage != "nydus" || p.Target != l.Build.Image) {
+			return errors.New("invalid referrer publication target")
+		}
+		if s.directPush && !pinned {
 			if !l.Build.Push || b.imageType != "both" || b.stage != "oci" || p.Stage != "oci" || p.Source == "" || p.Source != p.Target {
 				return errors.New("invalid direct OCI checkpoint")
 			}
@@ -75,7 +79,7 @@ func (s *Store) NextPublication(ctx context.Context, scope string) (Publication,
 	// A deferred or retired row consumed work. Scan a bounded batch before
 	// letting the executor sleep; the healthy direct path only claims its own ID.
 	for range 32 {
-		p, err := s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}',image FROM builds WHERE entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
+		p, err := s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds WHERE entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
  ORDER BY next_run_at,id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED`, scope)
 		if !errors.Is(err, ErrNoExecution) || p.ID == "" {
 			return p, err
@@ -87,13 +91,13 @@ func (s *Store) NextPublication(ctx context.Context, scope string) (Publication,
 // PublicationForExecution continues the sealed generation without waiting for a queue scan.
 // The original lease has already been released. Both claim paths reserve the same targets.
 func (s *Store) PublicationForExecution(ctx context.Context, l *ExecutionLease) (Publication, error) {
-	return s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}',image FROM builds
+	return s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds
  WHERE id=$1 AND execution_generation=$2 AND publishing FOR NO KEY UPDATE`, l.Build.ID, l.Generation)
 }
 
 func (s *Store) claimPublication(ctx context.Context, query string, args ...any) (p Publication, err error) {
 	err = s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly, &p.Conversion, &p.Image); err != nil {
+		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly, &p.Conversion); err != nil {
 			return err
 		}
 		if p.ReconcileOnly {

@@ -73,7 +73,7 @@ func (s *buildServer) parseConversion(c echo.Context) (string, error) {
 	if err != nil || hasNydusV3Suffix(image) {
 		return "", badInput("expected a fully qualified OCI image with a tag or SHA-256 digest")
 	}
-	if _, err := reference.ParseNamed(ensureNydusV3Suffix(conversionTarget(image))); err != nil {
+	if _, err := reference.ParseNamed(conversionTarget(image)); err != nil {
 		return "", badInput("invalid Nydus destination tag")
 	}
 	checker, ok := s.images.(*registryImageChecker)
@@ -208,8 +208,8 @@ func (r *registryImageChecker) conversionSource(ctx context.Context, image strin
 }
 
 func (r *registryImageChecker) conversionDestinationExists(ctx context.Context, image string) (bool, error) {
-	if hasNydusV3Suffix(image) {
-		return false, errors.New("expected an OCI conversion source")
+	if !hasNydusV3Suffix(image) && !strings.Contains(image, "@") {
+		return false, errors.New("expected a Nydus tag or an OCI digest")
 	}
 	reg, err := r.conversionRegistry(image)
 	if err != nil {
@@ -221,8 +221,11 @@ func (r *registryImageChecker) conversionDestinationExists(ctx context.Context, 
 }
 
 func (r *conversionRegistry) destinationExists(ctx context.Context) (bool, error) {
-	tag := ensureNydusV3Suffix(conversionTag(r.identifier))
-	body, err := r.get(ctx, "manifests/"+tag)
+	if r.subject != "" {
+		d, err := r.findReferrer(ctx)
+		return d != "", err
+	}
+	body, err := r.get(ctx, "manifests/"+ensureNydusV3Suffix(r.identifier))
 	if errors.Is(err, errManifestUnknown) {
 		return false, nil
 	}
@@ -231,19 +234,13 @@ func (r *conversionRegistry) destinationExists(ctx context.Context) (bool, error
 	}
 	// Never report a successful skip for an ingress error page or an
 	// unrelated JSON object returned with HTTP 200. Existing OCI and Docker
-	// manifests or indexes block publication for ordinary tag conversions.
+	// manifests or indexes need not themselves be Nydus to block publication.
 	var doc struct {
 		ocispec.Manifest
 		Manifests []ocispec.Descriptor `json:"manifests"`
 	}
 	if json.Unmarshal(body, &doc) != nil || doc.SchemaVersion != 2 {
 		return false, errors.New("invalid destination manifest or index")
-	}
-	// Digest conversions require an existing artifact to name this exact
-	// subject. A conflicting tag must neither be overwritten nor count as success.
-	if r.subject != "" && (doc.Subject == nil || doc.Subject.Digest != r.subject ||
-		doc.ArtifactType != nydusReferrerType || !isNydusV5(doc.Manifest)) {
-		return false, errors.New("Nydus destination conflicts with conversion subject")
 	}
 	refs := doc.Manifests
 	if doc.Manifests != nil {
@@ -308,17 +305,29 @@ func confirmedManifestUnknown(raw []byte) bool {
 	return true
 }
 
-// Resolve uses HEAD and loses the registry error code. Only a confirmed
-// MANIFEST_UNKNOWN on the exact sibling GET permits a new publication.
+// Only an explicit MANIFEST_UNKNOWN on the sibling GET permits a tag PUT.
 func (r *conversionRegistry) get(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.base+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	if strings.HasPrefix(path, "manifests/") {
-		req.Header.Set("Accept", strings.Join([]string{ocispec.MediaTypeImageManifest, images.MediaTypeDockerSchema2Manifest, ocispec.MediaTypeImageIndex, images.MediaTypeDockerSchema2ManifestList}, ", "))
+	return r.request(ctx, path, nil)
+}
+
+// Replay a registry challenge with a fresh body. Never follow a PUT redirect.
+func (r *conversionRegistry) request(ctx context.Context, path string, manifest []byte) ([]byte, error) {
+	method := http.MethodGet
+	if manifest != nil {
+		method = http.MethodPut
 	}
 	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, method, r.base+path, bytes.NewReader(manifest))
+		if err != nil {
+			return nil, err
+		}
+		if manifest != nil {
+			req.Header.Set("Content-Type", ocispec.MediaTypeImageManifest)
+		} else if strings.HasPrefix(path, "referrers/") {
+			req.Header.Set("Accept", ocispec.MediaTypeImageIndex)
+		} else if strings.HasPrefix(path, "manifests/") {
+			req.Header.Set("Accept", strings.Join([]string{ocispec.MediaTypeImageManifest, images.MediaTypeDockerSchema2Manifest, ocispec.MediaTypeImageIndex, images.MediaTypeDockerSchema2ManifestList}, ", "))
+		}
 		if err := r.auth.Authorize(ctx, req); err != nil {
 			return nil, errors.New("registry authorization failed")
 		}
@@ -332,6 +341,20 @@ func (r *conversionRegistry) get(ctx context.Context, path string) ([]byte, erro
 				return nil, errors.New("registry authorization failed")
 			}
 			continue
+		}
+		if manifest != nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated || resp.Header.Get("Docker-Content-Digest") != digest.FromBytes(manifest).String() {
+				return nil, fmt.Errorf("unconfirmed Nydus manifest PUT (HTTP %d)", resp.StatusCode)
+			}
+			return nil, nil
+		}
+		if strings.HasPrefix(path, "referrers/") {
+			mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			if resp.StatusCode != http.StatusOK || mt != ocispec.MediaTypeImageIndex || len(resp.Header.Values("Link")) != 0 {
+				resp.Body.Close()
+				return nil, fmt.Errorf("incomplete or unavailable referrers index (HTTP %d)", resp.StatusCode)
+			}
 		}
 		// ACR serves configs via signed OSS URLs. Follow only one blob redirect
 		// through the same host filter, without registry credentials or Referer.
