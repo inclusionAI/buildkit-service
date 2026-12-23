@@ -1494,7 +1494,12 @@ func (s *buildServer) runBuildStepAttempt(id string, snapshot *buildTask, step b
 		}
 
 		started := time.Now()
-		s.store.update(id, func(task *buildTask) {
+		// A slot may become available after cancellation but before ctx.Done
+		// is observed. Never move a terminal task back to running.
+		current, ok := s.store.update(id, func(task *buildTask) {
+			if task.Status != buildStatusQueued {
+				return
+			}
 			if task.StartedAt == nil {
 				task.StartedAt = &started
 			}
@@ -1502,6 +1507,11 @@ func (s *buildServer) runBuildStepAttempt(id string, snapshot *buildTask, step b
 			task.BuildkitAddr = slot.addr.addr
 			task.NodeIP = slot.addr.nodeIP
 		})
+		if !ok || current.Status != buildStatusRunning {
+			<-slot.sem
+			releaseGlobal()
+			return nil, context.Canceled
+		}
 		fmt.Fprintf(logFile, "build %s image %s on %s\n", step.Format, step.Image, slot.addr.addr)
 		var cacheSummary buildCacheSummary
 		var cacheSummarySink *buildCacheSummary
