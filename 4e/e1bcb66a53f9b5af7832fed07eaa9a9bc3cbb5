@@ -1,0 +1,27 @@
+cmd/buildctl-daemon/main_test.go
+  s_d1fab5f448d2b7::t_65cbadd14acff7 1392-1408,1410-1413
+  s_d1fab5f448d2b7::t_90b2429b579519 1409
+cmd/buildctl-daemon/main.go
+  s_d1fab5f448d2b7::t_11e1ed4ceaa59f 1497-1502,1510-1514
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "4ee1bcb66a53f9b5af7832fed07eaa9a9bc3cbb5",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_11e1ed4ceaa59f": 50,
+    "t_65cbadd14acff7": 50,
+    "t_90b2429b579519": 50
+  }
+}
