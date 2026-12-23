@@ -242,8 +242,16 @@ type conversionPublicationStore struct {
 	arms, skips int
 }
 
+func (s *conversionPublicationStore) RejectReferrer(ctx context.Context, p durable.Publication) error {
+	s.pending = nil
+	return nil
+}
+
 func (s *conversionPublicationStore) AdvancePublication(ctx context.Context, p durable.Publication, verified bool) (bool, error) {
 	if !verified {
+		if p.Phase == "selected" && len(s.pending) > 0 {
+			s.pending[0].Referrer = p.Referrer
+		}
 		s.arms++
 	}
 	return s.directPublicationTestStore.AdvancePublication(ctx, p, verified)

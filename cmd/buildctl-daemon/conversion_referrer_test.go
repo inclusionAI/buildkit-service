@@ -57,14 +57,44 @@ func TestDurableDigestConversionAdmission(t *testing.T) {
 	}
 }
 
+func TestConversionAdmissionRegistryAliases(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	checker := newTestRegistryImageChecker("registry-1.docker.io", time.Second, t.TempDir())
+	checker.hostRules["docker.io"] = checker.hostRules["registry-1.docker.io"]
+	f.server.images = checker
+	f.server.cfg.Executor.repository = "docker.io/team/app,registry-1.docker.io/team/app"
+	submit := func(image string, want int) string {
+		t.Helper()
+		payload := fmt.Sprintf(`{"image":%q,"image_type":"nydus"}`, image)
+		res, body, msg := compat.Do(f.client, http.MethodPost, "/v2/conversions", strings.NewReader(payload), map[string]string{"Content-Type": "application/json"})
+		if msg != "" || res.StatusCode != want {
+			t.Fatalf("submit %q: %s %v %s", image, msg, res, body)
+		}
+		return strings.TrimSpace(string(body))
+	}
+	for _, suffix := range []string{":Release", "@" + fakeImageDigest} {
+		f.server.durable.admission.EntryScope = "first"
+		var view buildTaskView
+		if json.Unmarshal([]byte(submit("docker.io/team/app"+suffix, 202)), &view) != nil || view.ID == "" {
+			t.Fatal(view)
+		}
+		f.server.durable.admission.EntryScope = "second"
+		if got := submit("registry-1.docker.io/team/app"+suffix, 202); got != `{"accepted":true}` {
+			t.Fatal(got)
+		}
+	}
+	f.server.cfg.Executor.repository = "docker.io/team/app"
+	submit("registry-1.docker.io/team/app@"+fakeImageDigest, 403)
+}
+
 func TestDigestConversionPublicationAndRecovery(t *testing.T) {
-	const cfgJSON = `{"config":{}}`
+	const cfgJSON = `{"os":"linux","architecture":"amd64","config":{}}`
 	manifest := func(cfg string) string {
 		return strings.Replace(conversionTestManifest(cfg), `"schemaVersion":2`, `"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"`, 1)
 	}
-	original := manifest(cfgJSON)
+	original := conversionTestManifest(cfgJSON)
 	srcDigest := digest.FromString(original)
-	nydusConfig := fmt.Sprintf(`{"config":{"Labels":{"io.akernel.nydus.source-digest":%q}}}`, srcDigest)
+	nydusConfig := fmt.Sprintf(`{"os":"linux","architecture":"amd64","config":{"Labels":{"io.akernel.nydus.source-digest":%q}}}`, srcDigest)
 	attempt := strings.Replace(manifest(nydusConfig), `"layers":[]`, `"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","size":5,"digest":"`+digest.FromString("layer").String()+`","annotations":{"containerd.io/snapshot/nydus-bootstrap":"true","containerd.io/snapshot/nydus-fs-version":"5"}}]`, 1)
 	exporter := digest.FromString(attempt)
 	var mu sync.Mutex
@@ -76,7 +106,7 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 		refs = append(refs, v1.Descriptor{MediaType: v1.MediaTypeImageManifest, ArtifactType: nydusReferrerType, Digest: d, Size: int64(len(raw))})
 	}
 	var puts int
-	var lost, delayed bool
+	var lost, delayed, denied, missingBootstrap bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -86,11 +116,24 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 			if delayed {
 				entries = nil
 			}
-			json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 2, "mediaType": v1.MediaTypeImageIndex, "manifests": entries})
+			json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 2, "manifests": entries})
 			return
 		}
 		ref := path.Base(r.URL.Path)
+		if r.Method == http.MethodHead && ref == digest.FromString("layer").String() {
+			if missingBootstrap {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", ref)
+			w.Header().Set("Content-Length", "5")
+			return
+		}
 		if r.Method == http.MethodPut {
+			if denied {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			if r.URL.Path != "/v2/team/app/manifests/"+digest.FromBytes(body).String() || r.Header.Get("Content-Type") != v1.MediaTypeImageManifest {
 				t.Errorf("unexpected publication: %s", r.URL.Path)
@@ -126,6 +169,48 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 	p := durable.Publication{ID: "test", Conversion: true, Stage: "nydus", Phase: "selected", Source: repo + ":durable-test", Target: image, Digest: exporter.String()}
 	store := &conversionPublicationStore{}
 	x := &buildExecutor{cfg: config{Executor: executorConfig{repository: repo}}, publication: checker, store: store}
+	for _, bad := range []string{
+		strings.Replace(nydusConfig, srcDigest.String(), fakeImageDigest, 1),
+		strings.Replace(nydusConfig, "amd64", "arm64", 1),
+		strings.Replace(nydusConfig, "linux", "other", 1),
+	} {
+		raw := strings.Replace(attempt, digest.FromString(nydusConfig).String(), digest.FromString(bad).String(), 1)
+		q := p
+		q.Digest = digest.FromString(raw).String()
+		mu.Lock()
+		objects[digest.FromString(bad).String()] = bad
+		objects[q.Digest] = raw
+		mu.Unlock()
+		if ok, err := x.publishOutput(ctx, q); ok || err == nil || !strings.Contains(err.Error(), "invalid Nydus config") || store.arms != 0 {
+			t.Fatal(ok, err)
+		}
+	}
+	var candidate v1.Manifest
+	if err := json.Unmarshal([]byte(attempt), &candidate); err != nil {
+		t.Fatal(err)
+	}
+	candidate.Annotations = map[string]string{"padding": ""}
+	base, _ := json.Marshal(candidate)
+	candidate.Annotations["padding"] = strings.Repeat("x", conversionMetadataLimit-len(base))
+	large, _ := json.Marshal(candidate)
+	q := p
+	q.Digest = digest.FromBytes(large).String()
+	mu.Lock()
+	objects[q.Digest] = string(large)
+	mu.Unlock()
+	if ok, err := x.publishOutput(ctx, q); ok || err == nil || !strings.Contains(err.Error(), "oversized Nydus referrer") || store.arms != 0 {
+		t.Fatal(ok, err)
+	}
+	mu.Lock()
+	denied = true
+	mu.Unlock()
+	store.pending = []durable.Publication{p}
+	if ok, err := x.publishOutput(ctx, p); ok || err != errReferrerDenied || len(store.pending) != 0 {
+		t.Fatal(ok, err)
+	}
+	mu.Lock()
+	denied = false
+	mu.Unlock()
 	for _, tc := range []string{"acknowledged", "lost response", "delayed index"} {
 		t.Run(tc, func(t *testing.T) {
 			mu.Lock()
@@ -144,11 +229,15 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 				}
 				mu.Lock()
 				delayed = false
+				delete(objects, exporter.String())
 				mu.Unlock()
 				if ok, err := x.publishOutput(ctx, store.pending[0]); !ok || err != nil {
 					t.Fatal(ok, err)
 				}
 			}
+			mu.Lock()
+			objects[exporter.String()] = attempt
+			mu.Unlock()
 			if got, err := checker.conversionSource(ctx, image); err != nil || got != "" {
 				t.Fatalf("retry: %q %v", got, err)
 			}
@@ -163,8 +252,15 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 			}
 		})
 	}
-	// Another scope published a different, valid result while this solve ran.
 	mu.Lock()
+	missingBootstrap = true
+	mu.Unlock()
+	if _, err := checker.conversionSource(ctx, image); err == nil || !strings.Contains(err.Error(), "bootstrap") {
+		t.Fatal(err)
+	}
+	// An external writer published a different, valid result while this solve ran.
+	mu.Lock()
+	missingBootstrap = false
 	other := objects[refs[0].Digest.String()] + " "
 	refs = nil
 	add(other)
@@ -199,6 +295,7 @@ func TestDigestReferrerIndexRequiresAuthoritativeMiss(t *testing.T) {
 		{"empty", `"manifests":[]`, 200, false, true},
 		{"ACR null", `"manifests":null`, 200, false, true},
 		{"other artifact", `"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":42,"digest":"` + fakeImageDigest + `","artifactType":"other"}]`, 200, false, true},
+		{"filtered", `"manifests":[]`, 200, false, false},
 		{"partial", `"manifests":[]`, 200, true, false},
 		{"missing", `"annotations":{}`, 200, false, false},
 		{"unsupported", `"manifests":[]`, 404, false, false},
@@ -211,6 +308,9 @@ func TestDigestReferrerIndexRequiresAuthoritativeMiss(t *testing.T) {
 					t.Errorf("unexpected URL %s", r.URL.Path)
 				}
 				w.Header().Set("Content-Type", v1.MediaTypeImageIndex)
+				if tc.name == "filtered" {
+					w.Header().Add("OCI-Filters-Applied", "artifactType")
+				}
 				if tc.partial {
 					w.Header().Set("Link", `</next>; rel="next"`)
 				}
@@ -221,6 +321,12 @@ func TestDigestReferrerIndexRequiresAuthoritativeMiss(t *testing.T) {
 			host := strings.TrimPrefix(srv.URL, "http://")
 			checker := newTestRegistryImageChecker(host, time.Second, t.TempDir())
 			exists, err := checker.conversionDestinationExists(t.Context(), host+"/team/app@"+fakeImageDigest)
+			if tc.status == 403 && err != nil {
+				info := classifyBuildFailure(err.Error())
+				if info.Code != "acr_http_403" || info.Phase != "pull" || !info.RegistryError || strings.Contains(err.Error(), host) {
+					t.Fatal(info, err)
+				}
+			}
 			if exists || (err == nil) != tc.miss {
 				t.Fatalf("exists=%v err=%v", exists, err)
 			}

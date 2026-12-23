@@ -84,6 +84,7 @@ type executorStore interface {
 	SealOutput(context.Context, *durable.ExecutionLease, durable.Publication) error
 	PublicationForExecution(context.Context, *durable.ExecutionLease) (durable.Publication, error)
 	AdvancePublication(context.Context, durable.Publication, bool) (bool, error)
+	RejectReferrer(context.Context, durable.Publication) error
 	SkipConversionPublication(context.Context, durable.Publication) (bool, error)
 	StartSolve(context.Context, *durable.ExecutionLease, string) error
 	UpdateRoutedTarget(context.Context, *durable.ExecutionLease, string) error
@@ -315,7 +316,7 @@ func runDurableExecutor(ctx context.Context, cfg config) error {
 			}
 		}()
 	}
-	if x.publicationSlots != nil && !e.directPush {
+	if x.publicationSlots != nil {
 		// A legacy worker can take six seconds to confirm one completed ref.
 		// Keep registry recovery bounded and allow unrelated attempts to progress.
 		for range min(4, e.concurrency) {
@@ -503,19 +504,26 @@ dispatch:
 	wg.Wait()
 }
 
-// Increment before inspecting the marker. Once drain-status observes the
-// marker, no claim which passed the check can be invisible to the operator.
-func (x *buildExecutor) admitClaim(ctx context.Context, allowPush bool) (*durable.ExecutionLease, error) {
+// Count before checking the marker so drain cannot miss an in-flight
+// claim or a publication that has acquired a database reservation.
+func (x *buildExecutor) beginWork() error {
 	x.active.Add(1)
 	if x.cfg.Executor.directPush && x.cfg.WorkDir != "" {
 		paused, err := maintenance(x.cfg.WorkDir)
 		if err != nil || paused {
 			x.active.Add(-1)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			return nil, durable.ErrNoExecution
+			return durable.ErrNoExecution
 		}
+	}
+	return nil
+}
+
+func (x *buildExecutor) admitClaim(ctx context.Context, allowPush bool) (*durable.ExecutionLease, error) {
+	if err := x.beginWork(); err != nil {
+		return nil, err
 	}
 	l, err := x.claimNext(ctx, allowPush)
 	if err != nil {

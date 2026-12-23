@@ -17,7 +17,7 @@ import (
 
 func nativeRequest(image string) SubmitRequest {
 	return SubmitRequest{
-		Image: image, RoutedTarget: image, ImageType: "nydus", Push: true, Conversion: true,
+		Image: image, RoutedTarget: image, ImageType: "nydus", Push: true, ConversionKey: image,
 		Zip: strings.NewReader("zip"), ZipBytes: 3, Options: json.RawMessage(`{"conversion":true,"retry":1}`),
 	}
 }
@@ -122,7 +122,7 @@ func testConversionReservation(t *testing.T, image string) {
 	b.EntryScope = "other"
 	b.MaxQueuedBuilds = 2
 	other, _, err := b.Submit(t.Context(), nativeRequest(image))
-	if err != nil || other.ID == next.ID {
+	if !errors.Is(err, ErrConversionActive) || other != nil {
 		t.Fatal("cross scope reuse", err)
 	}
 }
@@ -131,7 +131,7 @@ func TestConversionAbandonedReservation(t *testing.T) {
 	a, _ := openAdmission(t)
 	a.MaxQueuedBuilds = 1
 	r := UploadReservation{BuildID: newBuildID(t)[:32], EntryScope: a.EntryScope, Image: "registry.example.org/t:a", ReservedBytes: 3, ExpiresIn: time.Minute}
-	if rec, err := a.Store.reserveConversion(t.Context(), &r); rec != nil || err != nil {
+	if rec, err := a.Store.reserveConversion(t.Context(), &r, r.Image); rec != nil || err != nil {
 		t.Fatal(rec, err)
 	}
 	if _, err := a.Store.pool.Exec(t.Context(), "UPDATE uploads SET expires_at=now() WHERE build_id=$1", r.BuildID); err != nil {
@@ -280,60 +280,94 @@ func TestConversionPublicationDoesNotOverwrite(t *testing.T) {
 	}
 }
 
-// Separate scopes can each run a solve, but the registry has one referrer
-// namespace. A lost PUT response must not release the subject to another job.
 func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
-	ctx := t.Context()
-	a, _ := openAdmission(t)
-	store := a.Store
-	store.EnableDirectPushExecution()
-	registerExecutors(t, store, 1, executorWorker("w", "n", 1, 1))
-	image := "registry.example.org/team/test@" + digest.FromString("source").String()
-	build := func(scope string) *ExecutionLease {
-		t.Helper()
-		entry := *a
-		entry.EntryScope = scope
-		rec, _, err := entry.Submit(ctx, nativeRequest(image))
-		if err != nil {
-			t.Fatal(err)
-		}
-		l := claimExecutor(t, store, scope, rec.ID, "owner", "w")
-		if err = store.PinConversionSource(ctx, l, strings.Split(image, "@")[1]); err != nil {
-			t.Fatal(err)
-		}
-		if err = store.StartSolve(ctx, l, "nydus"); err != nil {
-			t.Fatal(err)
-		}
-		out := Publication{Stage: "nydus", Source: l.SolveRef("nydus"), Target: image, Digest: digest.FromString(scope).String()}
-		if err = store.SealOutput(ctx, l, out); err != nil {
-			t.Fatal(err)
-		}
-		return l
-	}
-	first, second := build("first"), build("second")
-	p, err := store.PublicationForExecution(ctx, first)
-	if err != nil || p.Target != image {
-		t.Fatal(p, err)
-	}
-	if ok, err := store.AdvancePublication(ctx, p, false); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if _, err := store.PublicationForExecution(ctx, second); !errors.Is(err, ErrNoExecution) {
-		t.Fatalf("second writer: %v", err)
-	}
-	execSQL(t, store, "UPDATE builds SET next_run_at=now() WHERE id=$1", p.ID)
-	p, err = store.NextPublication(ctx, "first")
-	if err != nil || p.Phase != "sending" || p.Target != image {
-		t.Fatal(p, err)
-	}
-	if ok, err := store.AdvancePublication(ctx, p, true); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	q, err := store.PublicationForExecution(ctx, second)
-	if err != nil || q.Target != image {
-		t.Fatal(q, err)
-	}
-	if ok, err := store.SkipConversionPublication(ctx, q); err != nil || !ok {
-		t.Fatal(ok, err)
+	for _, outcome := range []string{"verified", "denied", "lost then denied"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			a, _ := openAdmission(t)
+			a.KeepTTL = time.Hour
+			b := *a
+			b.EntryScope = "second"
+			s := a.Store
+			s.EnableDirectPushExecution()
+			registerExecutors(t, s, 1, executorWorker("w", "n", 1, 1))
+			source := digest.FromString("source").String()
+			image := "registry.example.org/team/test@" + source
+			rec, _, err := a.Submit(ctx, nativeRequest(image))
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := claimExecutor(t, s, a.EntryScope, rec.ID, "owner", "w")
+			if err = s.PinConversionSource(ctx, l, source); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.StartSolve(ctx, l, "nydus"); err != nil {
+				t.Fatal(err)
+			}
+			execSQL(t, s, "UPDATE builds SET lease_until=now(),next_run_at=now() WHERE id=$1", rec.ID)
+			if n, err := s.ReapExecutions(ctx, a.EntryScope, 10); err != nil || n != 0 {
+				t.Fatal(n, err)
+			}
+			expired, err := s.ExpiredPush(ctx, a.EntryScope)
+			if err != nil || expired.ID != rec.ID {
+				t.Fatal(expired, err)
+			}
+			out := Publication{Stage: "nydus", Source: l.SolveRef("nydus"), Target: image, Digest: digest.FromString("attempt").String()}
+			if err = s.RecoverPush(ctx, expired, &out); err != nil {
+				t.Fatal(err)
+			}
+			p, err := s.NextPublication(ctx, a.EntryScope)
+			if err != nil || !p.Conversion || p.Target != image {
+				t.Fatal(p, err)
+			}
+			expected := digest.FromString("final").String()
+			p.Referrer = expected
+			if ok, err := s.AdvancePublication(ctx, p, false); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			var locks int
+			if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM publication_targets WHERE build_id=$1", p.ID).Scan(&locks); err != nil || locks != 0 {
+				t.Fatal(locks, err)
+			}
+			if other, _, err := b.Submit(ctx, nativeRequest(image)); !errors.Is(err, ErrConversionActive) || other != nil {
+				t.Fatal(other, err)
+			}
+			execSQL(t, s, "UPDATE builds SET next_run_at=now() WHERE id=$1", p.ID)
+			p, err = s.NextPublication(ctx, a.EntryScope)
+			if err != nil || p.Phase != "sending" || p.Referrer != expected {
+				t.Fatal(p, err)
+			}
+			switch outcome {
+			case "verified":
+				if ok, err := s.AdvancePublication(ctx, p, true); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+			case "denied":
+				if err := s.RejectReferrer(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			case "lost then denied":
+				execSQL(t, s, "UPDATE execution_outputs SET send_after=now() WHERE build_id=$1", p.ID)
+				if ok, err := s.AdvancePublication(ctx, p, false); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				if err := s.RejectReferrer(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := b.Submit(ctx, nativeRequest(image)); !errors.Is(err, ErrConversionActive) {
+					t.Fatal(err)
+				}
+				execSQL(t, s, "UPDATE builds SET deadline_at=now()-interval '46 seconds',next_run_at=now() WHERE id=$1", p.ID)
+				if _, err = s.NextPublication(ctx, a.EntryScope); !errors.Is(err, ErrNoExecution) {
+					t.Fatal(err)
+				}
+				if ok, err := s.AdvancePublication(ctx, p, false); ok || err != nil {
+					t.Fatal(ok, err)
+				}
+			}
+			if next, _, err := b.Submit(ctx, nativeRequest(image)); err != nil || next.ID == rec.ID {
+				t.Fatal(next, err)
+			}
+		})
 	}
 }

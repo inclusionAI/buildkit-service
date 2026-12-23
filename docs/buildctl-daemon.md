@@ -74,7 +74,7 @@ For a digest input, submit `registry.example.com/team/app@sha256:<64 hex digits>
 
 The entry rejects invalid fields with 400, disallowed registry or destination policies with 403, oversized bodies with 413 and unsupported content types with 415. A routed default mode returns 503.
 
-HTTP 202 returns a build ID. Poll `GET /v2/builds/{id}` and read `GET /v2/builds/{id}/logs`. The executor checks the manifest and image configuration after acceptance, with a 4 MiB limit per metadata response. It requires one OCI or Docker image and rejects indexes, artifacts, Nydus sources and images with `ONBUILD` instructions. A new output carries the label `io.akernel.nydus.source-digest`.
+HTTP 202 returns a build ID for a new conversion or an active conversion owned by this entry scope. If a different scope already owns the active conversion, the response is HTTP 202 with `{"accepted":true}` and no ID. When an ID is present, poll `GET /v2/builds/{id}` and read `GET /v2/builds/{id}/logs`. The executor checks the manifest and image configuration after acceptance, with a 4 MiB limit per metadata response. It requires one OCI or Docker image and rejects indexes, artifacts, Nydus sources and images with `ONBUILD` instructions. A new output carries the label `io.akernel.nydus.source-digest`.
 
 For tag inputs, a valid manifest or index already present at the destination counts as a successful skip. A skip does not verify the image format or match the current source digest. Only an explicit registry `MANIFEST_UNKNOWN` allows a new output. Use a fresh source tag for each version and reserve its matching destination for this conversion. See [durable execution](distributed-daemon.md) for recovery, concurrent writers and rollout order.
 

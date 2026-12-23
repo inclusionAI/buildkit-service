@@ -111,8 +111,11 @@ func writeConversionDockerfile(dir, image, digestValue string) (string, error) {
 type conversionRegistry struct {
 	base, repo, identifier string
 	subject                digest.Digest
-	client                 *http.Client
-	auth                   docker.Authorizer
+	// A conversionRegistry is scoped to one operation on one source.
+	source   ocispec.Descriptor
+	platform ocispec.Platform
+	client   *http.Client
+	auth     docker.Authorizer
 }
 
 // A wildcard used for credential-free HEAD requests is insufficient for
@@ -171,40 +174,56 @@ func (r *registryImageChecker) conversionSource(ctx context.Context, image strin
 	ctx, cancel := context.WithTimeout(ctx, reg.client.Timeout)
 	defer cancel()
 	ctx = docker.ContextWithAppendPullRepositoryScope(ctx, reg.repo)
-	body, err := reg.get(ctx, "manifests/"+reg.identifier)
-	if err != nil {
-		return "", fmt.Errorf("resolve source metadata: read source manifest: %w", err)
-	}
-	if reg.subject != "" && digest.FromBytes(body) != reg.subject {
-		return "", errors.New("conversion source digest mismatch")
-	}
-	var m ocispec.Manifest
-	if json.Unmarshal(body, &m) != nil || m.SchemaVersion != 2 || (m.MediaType != "" && !images.IsManifestType(m.MediaType)) ||
-		(reg.subject != "" && m.MediaType == "") || m.ArtifactType != "" || m.Subject != nil || m.Layers == nil || !images.IsConfigType(m.Config.MediaType) ||
-		m.Config.Digest.Validate() != nil || m.Config.Size <= 0 || m.Config.Size > conversionMetadataLimit {
-		return "", errors.New("conversion requires a single OCI or Docker image manifest")
-	}
-	for _, layer := range m.Layers {
-		if _, bootstrap := layer.Annotations["containerd.io/snapshot/nydus-bootstrap"]; bootstrap || !images.IsLayerType(layer.MediaType) || layer.Digest.Validate() != nil || layer.Size < 0 {
-			return "", errors.New("cannot convert Nydus or unsupported layers")
-		}
-	}
-	config, err := reg.get(ctx, "blobs/"+m.Config.Digest.String())
-	if err != nil {
-		return "", fmt.Errorf("resolve source metadata: read source config: %w", err)
-	}
-	var cfg *dockerspec.DockerOCIImage
-	if digest.FromBytes(config) != m.Config.Digest || int64(len(config)) != m.Config.Size || json.Unmarshal(config, &cfg) != nil || cfg == nil {
-		return "", errors.New("invalid source image config")
-	}
-	if len(cfg.Config.OnBuild) != 0 {
-		return "", errors.New("cannot convert images with ONBUILD instructions")
+	if err := reg.loadSource(ctx); err != nil {
+		return "", err
 	}
 	exists, err := reg.destinationExists(ctx)
 	if err != nil || exists {
 		return "", err
 	}
-	return digest.FromBytes(body).String(), nil
+	return reg.source.Digest.String(), nil
+}
+
+func (reg *conversionRegistry) loadSource(ctx context.Context) error {
+	if reg.source.Digest != "" {
+		return nil
+	}
+	var mt string
+	body, err := reg.request(ctx, "manifests/"+reg.identifier, nil, &mt)
+	if err != nil {
+		return fmt.Errorf("resolve source metadata: read source manifest: %w", err)
+	}
+	if reg.subject != "" && digest.FromBytes(body) != reg.subject {
+		return errors.New("conversion source digest mismatch")
+	}
+	var m ocispec.Manifest
+	if json.Unmarshal(body, &m) != nil || m.SchemaVersion != 2 || (m.MediaType != "" && m.MediaType != mt) ||
+		m.ArtifactType != "" || m.Subject != nil || m.Layers == nil || !images.IsConfigType(m.Config.MediaType) ||
+		m.Config.Digest.Validate() != nil || m.Config.Size <= 0 || m.Config.Size > conversionMetadataLimit {
+		return errors.New("conversion requires a single OCI or Docker image manifest")
+	}
+	for _, layer := range m.Layers {
+		if _, bootstrap := layer.Annotations["containerd.io/snapshot/nydus-bootstrap"]; bootstrap || !images.IsLayerType(layer.MediaType) || layer.Digest.Validate() != nil || layer.Size < 0 {
+			return errors.New("cannot convert Nydus or unsupported layers")
+		}
+	}
+	config, err := reg.get(ctx, "blobs/"+m.Config.Digest.String())
+	if err != nil {
+		return fmt.Errorf("resolve source metadata: read source config: %w", err)
+	}
+	var cfg *dockerspec.DockerOCIImage
+	if digest.FromBytes(config) != m.Config.Digest || int64(len(config)) != m.Config.Size || json.Unmarshal(config, &cfg) != nil || cfg == nil {
+		return errors.New("invalid source image config")
+	}
+	if len(cfg.Config.OnBuild) != 0 {
+		return errors.New("cannot convert images with ONBUILD instructions")
+	}
+	if reg.subject != "" && (cfg.OS == "" || cfg.Architecture == "") {
+		return errors.New("missing conversion source platform")
+	}
+	reg.source = ocispec.Descriptor{MediaType: mt, Digest: digest.FromBytes(body), Size: int64(len(body))}
+	reg.platform = cfg.Platform
+	return nil
 }
 
 func (r *registryImageChecker) conversionDestinationExists(ctx context.Context, image string) (bool, error) {
@@ -263,6 +282,8 @@ func (r *conversionRegistry) destinationExists(ctx context.Context) (bool, error
 
 const conversionMetadataLimit = 4 << 20
 
+var errReferrerDenied = errors.New("registry denied Nydus manifest PUT")
+
 var errManifestUnknown = errors.New("manifest unknown")
 
 // A malformed or ambiguous 404 must not grant permission to publish. The
@@ -307,11 +328,11 @@ func confirmedManifestUnknown(raw []byte) bool {
 
 // Only an explicit MANIFEST_UNKNOWN on the sibling GET permits a tag PUT.
 func (r *conversionRegistry) get(ctx context.Context, path string) ([]byte, error) {
-	return r.request(ctx, path, nil)
+	return r.request(ctx, path, nil, nil)
 }
 
 // Replay a registry challenge with a fresh body. Never follow a PUT redirect.
-func (r *conversionRegistry) request(ctx context.Context, path string, manifest []byte) ([]byte, error) {
+func (r *conversionRegistry) request(ctx context.Context, path string, manifest []byte, responseType *string) ([]byte, error) {
 	method := http.MethodGet
 	if manifest != nil {
 		method = http.MethodPut
@@ -338,12 +359,18 @@ func (r *conversionRegistry) request(ctx context.Context, path string, manifest 
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			resp.Body.Close()
 			if r.auth.AddResponses(ctx, []*http.Response{resp}) != nil {
+				if manifest != nil {
+					return nil, errReferrerDenied
+				}
 				return nil, errors.New("registry authorization failed")
 			}
 			continue
 		}
 		if manifest != nil {
 			resp.Body.Close()
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+				return nil, errReferrerDenied
+			}
 			if resp.StatusCode != http.StatusCreated || resp.Header.Get("Docker-Content-Digest") != digest.FromBytes(manifest).String() {
 				return nil, fmt.Errorf("unconfirmed Nydus manifest PUT (HTTP %d)", resp.StatusCode)
 			}
@@ -351,9 +378,9 @@ func (r *conversionRegistry) request(ctx context.Context, path string, manifest 
 		}
 		if strings.HasPrefix(path, "referrers/") {
 			mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-			if resp.StatusCode != http.StatusOK || mt != ocispec.MediaTypeImageIndex || len(resp.Header.Values("Link")) != 0 {
+			if resp.StatusCode != http.StatusOK || mt != ocispec.MediaTypeImageIndex || len(resp.Header.Values("Link")) != 0 || strings.TrimSpace(strings.Join(resp.Header.Values("OCI-Filters-Applied"), "")) != "" {
 				resp.Body.Close()
-				return nil, fmt.Errorf("incomplete or unavailable referrers index (HTTP %d)", resp.StatusCode)
+				return nil, fmt.Errorf("failed to fetch registry referrers index (HTTP %d)", resp.StatusCode)
 			}
 		}
 		// ACR serves configs via signed OSS URLs. Follow only one blob redirect
@@ -386,7 +413,11 @@ func (r *conversionRegistry) request(ctx context.Context, path string, manifest 
 		switch resp.StatusCode {
 		case http.StatusOK:
 			if strings.HasPrefix(path, "manifests/") && !hasNydusV3Suffix(path) {
-				if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); !images.IsManifestType(mt) {
+				mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+				if responseType != nil {
+					*responseType = mt
+				}
+				if !images.IsManifestType(mt) {
 					return nil, errors.New("expected a single image manifest")
 				}
 			}

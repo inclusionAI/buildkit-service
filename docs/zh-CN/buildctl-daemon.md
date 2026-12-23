@@ -74,7 +74,7 @@ JSON 请求体上限为 4 KiB，仅接收 `image` 和 `image_type` 两个字段�
 
 字段不合法时入口返回 400，仓库或发布目标未获允许时返回 403，请求体过大时返回 413，内容类型不支持时返回 415。默认模式启用了路由时返回 503。
 
-接单后返回 HTTP 202 和构建 ID。轮询 `GET /v2/builds/{id}`，通过 `GET /v2/builds/{id}/logs` 查看日志。执行器在接单后校验 manifest 和镜像配置，每次元数据响应上限为 4 MiB。仅支持单个 OCI 或 Docker 镜像，不支持镜像索引、制品、Nydus 源镜像或带 `ONBUILD` 指令的镜像。新产物带有 `io.akernel.nydus.source-digest` 标签。
+新任务和当前作用域内的重复请求返回 HTTP 202 和构建 ID。如果相同转换已在其他作用域执行，则返回 HTTP 202 和 `{"accepted":true}`，不返回构建 ID。拿到 ID 后可轮询 `GET /v2/builds/{id}`，通过 `GET /v2/builds/{id}/logs` 查看日志。执行器在接单后校验 manifest 和镜像配置，每次元数据响应上限为 4 MiB。仅支持单个 OCI 或 Docker 镜像，不支持镜像索引、制品、Nydus 源镜像或带 `ONBUILD` 指令的镜像。新产物带有 `io.akernel.nydus.source-digest` 标签。
 
 按标签提交时，目标标签已有有效 manifest 或索引时，任务跳过转换并返回成功。跳过时不会核实目标格式或确认其是否对应当前源摘要。只有仓库明确返回 `MANIFEST_UNKNOWN` 时才允许新建产物。每个版本使用新的源标签，并将对应的目标标签留给该转换任务独占。恢复、并发写入及升级顺序见[持久化构建](distributed-daemon.md)。
 

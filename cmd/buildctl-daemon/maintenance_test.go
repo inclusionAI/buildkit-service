@@ -51,6 +51,12 @@ func TestMaintenanceClaimFence(t *testing.T) {
 	if _, err := x.admitClaim(t.Context(), true); !errors.Is(err, durable.ErrNoExecution) {
 		t.Fatal(err)
 	}
+	if _, _, err := x.publishNext(t.Context(), nil); !errors.Is(err, durable.ErrNoExecution) {
+		t.Fatal("background publication bypassed maintenance", err)
+	}
+	if err := x.recoverAttempt(t.Context(), nil, nil); !errors.Is(err, durable.ErrNoExecution) {
+		t.Fatal("attempt recovery bypassed maintenance", err)
+	}
 	if !x.logs.streams.Try() || status() {
 		t.Fatal("pending log flush invisible")
 	}

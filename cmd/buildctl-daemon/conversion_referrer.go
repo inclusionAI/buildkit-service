@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"buildctl-batch/internal/durable"
-	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
@@ -32,8 +31,7 @@ func normalizeConversionReference(image string) (string, string, error) {
 	return named.String(), reference.Domain(named), nil
 }
 
-// The database reserves the normalized subject, not an output tag. Different
-// scopes publishing the same platform digest contend on one publication target.
+// A pinned source is the subject of an untagged artifact.
 func conversionTarget(image string) string {
 	if strings.Contains(image, "@") {
 		return image
@@ -68,7 +66,7 @@ func (r *conversionRegistry) findReferrer(ctx context.Context) (digest.Digest, e
 		Manifests     json.RawMessage
 	}
 	var refs []ocispec.Descriptor
-	if json.Unmarshal(raw, &index) != nil || index.SchemaVersion != 2 || index.MediaType != ocispec.MediaTypeImageIndex ||
+	if json.Unmarshal(raw, &index) != nil || index.SchemaVersion != 2 || (index.MediaType != "" && index.MediaType != ocispec.MediaTypeImageIndex) ||
 		json.Unmarshal(index.Manifests, &refs) != nil {
 		return "", errors.New("invalid referrers index")
 	}
@@ -90,31 +88,57 @@ func (r *conversionRegistry) findReferrer(ctx context.Context) (digest.Digest, e
 	if match == nil {
 		return "", nil
 	}
-	raw, err = r.get(ctx, "manifests/"+match.Digest.String())
+	m, size, err := r.nydusManifest(ctx, match.Digest)
 	if err != nil {
 		return "", err
 	}
-	var m ocispec.Manifest
-	if int64(len(raw)) != match.Size || digest.FromBytes(raw) != match.Digest || json.Unmarshal(raw, &m) != nil ||
-		m.ArtifactType != nydusReferrerType || !isNydusV5(m) || m.Subject == nil || m.Subject.Digest != r.subject ||
-		!images.IsManifestType(m.Subject.MediaType) || m.Subject.Size <= 0 || m.Config.Digest.Validate() != nil ||
-		m.Config.Digest.Algorithm() != digest.SHA256 || m.Config.Size <= 0 || m.Config.Size > conversionMetadataLimit {
+	if size != match.Size || m.ArtifactType != nydusReferrerType || m.Subject == nil ||
+		m.Subject.Digest != r.source.Digest || m.Subject.MediaType != r.source.MediaType || m.Subject.Size != r.source.Size {
 		return "", errors.New("invalid Nydus referrer for conversion subject")
-	}
-	raw, err = r.get(ctx, "blobs/"+m.Config.Digest.String())
-	if err != nil {
-		return "", err
-	}
-	var cfg ocispec.Image
-	if digest.FromBytes(raw) != m.Config.Digest || int64(len(raw)) != m.Config.Size || json.Unmarshal(raw, &cfg) != nil ||
-		cfg.Config.Labels["io.akernel.nydus.source-digest"] != r.identifier {
-		return "", errors.New("invalid Nydus source label")
 	}
 	return match.Digest, nil
 }
 
-// An execution can outlive its original entry. Reconstruct the exact same
-// content from the pinned source and attempt on every takeover.
+// Apply identical content, source and platform checks before publishing
+// a private attempt and when accepting an existing referrer.
+func (r *conversionRegistry) nydusManifest(ctx context.Context, id digest.Digest) (*ocispec.Manifest, int64, error) {
+	if err := r.loadSource(ctx); err != nil {
+		return nil, 0, err
+	}
+	var mt string
+	raw, err := r.request(ctx, "manifests/"+id.String(), nil, &mt)
+	if err != nil {
+		return nil, 0, err
+	}
+	var m ocispec.Manifest
+	if digest.FromBytes(raw) != id || json.Unmarshal(raw, &m) != nil || mt != ocispec.MediaTypeImageManifest ||
+		(m.MediaType != "" && m.MediaType != mt) || !isNydusV5(m) || m.Config.Digest.Validate() != nil ||
+		m.Config.Digest.Algorithm() != digest.SHA256 || m.Config.Size <= 0 || m.Config.Size > conversionMetadataLimit {
+		return nil, 0, errors.New("invalid RAFS v5 manifest")
+	}
+	m.MediaType = mt
+	config, err := r.get(ctx, "blobs/"+m.Config.Digest.String())
+	if err != nil {
+		return nil, 0, err
+	}
+	var cfg ocispec.Image
+	if digest.FromBytes(config) != m.Config.Digest || int64(len(config)) != m.Config.Size || json.Unmarshal(config, &cfg) != nil ||
+		cfg.Config.Labels["io.akernel.nydus.source-digest"] != r.identifier ||
+		cfg.OS != r.platform.OS || cfg.Architecture != r.platform.Architecture {
+		return nil, 0, errors.New("invalid Nydus config, source label or platform")
+	}
+	for _, layer := range m.Layers {
+		if layer.MediaType == "" || layer.Size <= 0 || layer.Digest.Validate() != nil || layer.Digest.Algorithm() != digest.SHA256 {
+			return nil, 0, errors.New("invalid Nydus layer descriptor")
+		}
+	}
+	bootstrap := m.Layers[len(m.Layers)-1]
+	if err := checkRegistryBlob(ctx, r.client, r.auth, r.base+"blobs/"+bootstrap.Digest.String(), bootstrap); err != nil {
+		return nil, 0, errors.New("registry could not verify Nydus bootstrap")
+	}
+	return &m, int64(len(raw)), nil
+}
+
 func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publication) (bool, error) {
 	if _, _, err := x.cfg.Executor.conversionRefs(p.Target, "durable-check"); err != nil || p.Stage != imageTypeNydus {
 		return false, errors.New("invalid referrer publication")
@@ -130,37 +154,58 @@ func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publicati
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	ctx = docker.WithScope(ctx, "repository:"+reg.repo+":pull,push")
-	body, err := reg.referrerManifest(ctx, attempt)
-	if err != nil {
-		return false, err
-	}
-	expected := digest.FromBytes(body)
-	// The shared publication_targets reservation is already held. Recheck
-	// after taking it, since another scope may have won during the solve.
+	// Reconcile the durable selection before touching the private attempt.
+	// Recovery still works after the registry collects that attempt.
 	found, err := reg.findReferrer(ctx)
 	if err != nil {
 		return false, err
 	}
 	if found != "" {
-		if found == expected {
-			return x.store.AdvancePublication(ctx, p, true)
-		}
 		if p.Phase == "selected" {
 			return x.store.SkipConversionPublication(ctx, p)
 		}
-		return false, errPublicationConflict
+		if found.String() != p.Referrer {
+			return false, errPublicationConflict
+		}
+		return x.store.AdvancePublication(ctx, p, true)
 	}
 	if p.ReconcileOnly {
 		return false, nil
 	}
+	m, _, err := reg.nydusManifest(ctx, attempt)
+	if err != nil {
+		return false, err
+	}
+	if m.Subject != nil || m.ArtifactType != "" {
+		return false, errors.New("expected a private Nydus attempt")
+	}
+	m.Subject = &reg.source
+	m.ArtifactType = nydusReferrerType
+	body, err := json.Marshal(m)
+	if err != nil {
+		return false, err
+	}
+	if len(body) > conversionMetadataLimit {
+		return false, errors.New("oversized Nydus referrer manifest")
+	}
+	expected := digest.FromBytes(body)
+	if p.Referrer != "" && p.Referrer != expected.String() {
+		return false, errPublicationConflict
+	}
+	p.Referrer = expected.String()
 	armed, err := x.store.AdvancePublication(ctx, p, false)
 	if !armed || err != nil {
 		return false, err
 	}
-	if _, err = reg.request(ctx, "manifests/"+expected.String(), body); err != nil {
+	if _, err = reg.request(ctx, "manifests/"+expected.String(), body, nil); err != nil {
+		if errors.Is(err, errReferrerDenied) && p.Phase == "selected" {
+			if releaseErr := x.store.RejectReferrer(ctx, p); releaseErr != nil {
+				return false, releaseErr
+			}
+		}
 		return false, err
 	}
-	// Keep the reservation until readers can actually discover this result.
+	// Complete the job only when readers can discover this result.
 	// A delayed index or lost PUT receipt is retried by the sending phase.
 	found, err = reg.findReferrer(ctx)
 	if err != nil || found != expected {
@@ -170,39 +215,8 @@ func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publicati
 	return x.store.AdvancePublication(ctx, p, true)
 }
 
-func (reg *conversionRegistry) referrerManifest(ctx context.Context, attempt digest.Digest) ([]byte, error) {
-	source, err := reg.get(ctx, "manifests/"+reg.identifier)
-	if err != nil {
-		return nil, err
-	}
-	if digest.FromBytes(source).String() != reg.identifier {
-		return nil, errors.New("conversion subject digest mismatch")
-	}
-	output, err := reg.get(ctx, "manifests/"+attempt.String())
-	if err != nil {
-		return nil, err
-	}
-	if digest.FromBytes(output) != attempt {
-		return nil, errPublicationConflict
-	}
-	return attachConversionSubject(source, output)
-}
-
-func attachConversionSubject(source, output []byte) ([]byte, error) {
-	var original, m ocispec.Manifest
-	if json.Unmarshal(source, &original) != nil || original.SchemaVersion != 2 || !images.IsManifestType(original.MediaType) {
-		return nil, errors.New("invalid conversion subject")
-	}
-	if json.Unmarshal(output, &m) != nil || m.Subject != nil || m.ArtifactType != "" || !isNydusV5(m) {
-		return nil, errors.New("expected a RAFS v5 attempt manifest")
-	}
-	m.Subject = &ocispec.Descriptor{MediaType: original.MediaType, Digest: digest.FromBytes(source), Size: int64(len(source))}
-	m.ArtifactType = nydusReferrerType
-	return json.Marshal(m)
-}
-
 func isNydusV5(m ocispec.Manifest) bool {
-	if m.SchemaVersion != 2 || m.MediaType != ocispec.MediaTypeImageManifest ||
+	if m.SchemaVersion != 2 ||
 		len(m.Layers) == 0 || m.Config.MediaType != ocispec.MediaTypeImageConfig {
 		return false
 	}

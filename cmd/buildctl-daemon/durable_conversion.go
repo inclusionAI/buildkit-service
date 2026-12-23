@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"buildctl-batch/internal/durable"
+	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/labstack/echo/v4"
 )
 
@@ -54,6 +57,12 @@ func (s *buildServer) durableConversion(c echo.Context) error {
 	if err != nil || cfg.RoutingEnabled {
 		return durableHTTPError(c, &submitInputError{http.StatusServiceUnavailable, "conversions require an unrouted default mode"})
 	}
+	// Deduplicate registry aliases only after checking the requested name.
+	host, path, _ := strings.Cut(image, "/")
+	api, err := docker.DefaultHost(host)
+	if err != nil {
+		return durableHTTPError(c, err)
+	}
 	archive, err := conversionArchive(image)
 	if err != nil {
 		return durableHTTPError(c, err)
@@ -67,9 +76,13 @@ func (s *buildServer) durableConversion(c echo.Context) error {
 	admission := *d.admission
 	admission.UploadTTL = min(admission.UploadTTL, 30*time.Second)
 	rec, _, err := admission.Submit(c.Request().Context(), durable.SubmitRequest{
-		Conversion: true, Image: image, RoutedTarget: image, Mode: mode, ImageType: imageTypeNydus, Push: true,
+		ConversionKey: api + "/" + path, Image: image, RoutedTarget: image, Mode: mode, ImageType: imageTypeNydus, Push: true,
 		Zip: archive, ZipBytes: int64(archive.Len()), Options: options,
 	})
+	if errors.Is(err, durable.ErrConversionActive) {
+		d.accepted.Add(1)
+		return c.JSON(http.StatusAccepted, map[string]bool{"accepted": true})
+	}
 	if err != nil {
 		return durableHTTPError(c, err)
 	}

@@ -186,7 +186,7 @@ func testConversionFailure(t *testing.T, direct, exporter, recovery bool) {
 		t.Fatal(err)
 	}
 	rec, _, err := f.server.durable.admission.Submit(ctx, durable.SubmitRequest{
-		Conversion: true, Image: image, RoutedTarget: image, ImageType: imageTypeNydus, Mode: defaultBuildMode,
+		ConversionKey: image, Image: image, RoutedTarget: image, ImageType: imageTypeNydus, Mode: defaultBuildMode,
 		Push: true, Zip: archive, ZipBytes: int64(archive.Len()), Options: opts,
 	})
 	if err != nil {

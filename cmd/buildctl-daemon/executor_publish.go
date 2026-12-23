@@ -97,22 +97,32 @@ func (x *buildExecutor) acquirePublicationSlot(ctx context.Context) error {
 	return x.publicationSlots.Acquire(ctx)
 }
 
+func (x *buildExecutor) publishNext(ctx context.Context, s *durable.Store) (durable.Publication, bool, error) {
+	if err := x.beginWork(); err != nil {
+		return durable.Publication{}, false, err
+	}
+	defer x.active.Add(-1)
+	p, err := s.NextPublication(ctx, x.cfg.DurableScope)
+	if err != nil {
+		return p, false, err
+	}
+	until := p.Deadline
+	if p.ReconcileOnly {
+		until = time.Now().Add(x.cfg.RegistryTimeout)
+	}
+	op, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	if err = x.acquirePublicationSlot(op); err != nil {
+		return p, false, err
+	}
+	defer x.publicationSlots.Release()
+	verified, err := x.publishOutput(op, p)
+	return p, verified, err
+}
+
 func (x *buildExecutor) publishLoop(ctx context.Context, s *durable.Store) {
 	for ctx.Err() == nil {
-		p, err := s.NextPublication(ctx, x.cfg.DurableScope)
-		var verified bool
-		if err == nil {
-			until := p.Deadline
-			if p.ReconcileOnly {
-				until = time.Now().Add(x.cfg.RegistryTimeout)
-			}
-			op, cancel := context.WithDeadline(ctx, until)
-			if err = x.acquirePublicationSlot(op); err == nil {
-				verified, err = x.publishOutput(op, p)
-				x.publicationSlots.Release()
-			}
-			cancel()
-		}
+		p, verified, err := x.publishNext(ctx, s)
 		if verified && err == nil {
 			continue
 		}
@@ -255,6 +265,10 @@ func (x *buildExecutor) recoverAttempts(ctx context.Context, store *durable.Stor
 }
 
 func (x *buildExecutor) recoverAttempt(ctx context.Context, s *durable.Store, runner *realBuildRunner) error {
+	if err := x.beginWork(); err != nil {
+		return err
+	}
+	defer x.active.Add(-1)
 	p, err := s.ExpiredPush(ctx, x.cfg.DurableScope)
 	if err != nil {
 		return err

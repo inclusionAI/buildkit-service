@@ -10,10 +10,14 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
+// ErrConversionActive acknowledges work owned by a different entry without
+// exposing its build or file identifiers.
+var ErrConversionActive = errors.New("conversion already active in another scope")
+
 // A second entry must not charge another queue slot or return a staging ID
 // before the first entry has a durable receipt. Never hold a connection while
 // waiting on the file service. The caller supplies the admission deadline.
-func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*BuildRecord, error) {
+func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation, key string) (*BuildRecord, error) {
 	for delay := 10 * time.Millisecond; ; delay = min(delay*2, 250*time.Millisecond) {
 		var rec *BuildRecord
 		var pending bool
@@ -23,8 +27,9 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 			var err error
 			rec, err = s.admissionTx(ctx, func(tx pgx.Tx) (*BuildRecord, error) {
 				pending = false
-				// Serialize short reservations for the same scope and tag only.
-				if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))", r.EntryScope+"\n"+r.Image); err != nil {
+				// Only the reservation uses the shared (empty) namespace.
+				// The build and upload retain their original entry scope.
+				if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))", key); err != nil {
 					return nil, err
 				}
 				var id, state string
@@ -32,7 +37,7 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 				// this COMMIT wait for replication past the original admission.
 				err := tx.QueryRow(ctx, `SELECT u.build_id,u.state FROM conversion_requests c
                     JOIN uploads u ON u.build_id=c.upload_id
-                    WHERE c.entry_scope=$1 AND c.image=$2 FOR UPDATE OF u`, r.EntryScope, r.Image).Scan(&id, &state)
+                    WHERE c.entry_scope='' AND c.image=$1 FOR UPDATE OF u`, key).Scan(&id, &state)
 				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return nil, err
 				}
@@ -49,7 +54,7 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 						return nil, nil
 					}
 				case "committed":
-					previous, err := scanBuild(tx.QueryRow(ctx, selectBuild+` AND id=$1 AND entry_scope=$2 AND state IN ('queued','running')`, id, r.EntryScope))
+					previous, err := scanBuild(tx.QueryRow(ctx, selectBuild+` AND id=$1 AND (state IN ('queued','running') OR publishing)`, id))
 					if err == nil {
 						return previous, nil
 					}
@@ -62,12 +67,15 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 				if err := reserveUpload(ctx, tx, *r); err != nil {
 					return nil, err
 				}
-				_, err = tx.Exec(ctx, `INSERT INTO conversion_requests(entry_scope,image,upload_id) VALUES($1,$2,$3)
-                    ON CONFLICT (entry_scope,image) DO UPDATE SET upload_id=EXCLUDED.upload_id`, r.EntryScope, r.Image, r.BuildID)
+				_, err = tx.Exec(ctx, `INSERT INTO conversion_requests(entry_scope,image,upload_id) VALUES('',$1,$2)
+                    ON CONFLICT (entry_scope,image) DO UPDATE SET upload_id=EXCLUDED.upload_id`, key, r.BuildID)
 				return nil, err
 			})
 			return err
 		})
+		if err == nil && rec != nil && rec.EntryScope != r.EntryScope {
+			return nil, ErrConversionActive
+		}
 		if err != nil || !pending {
 			return rec, err
 		}
@@ -137,9 +145,21 @@ func (s *Store) SkipConversionPublication(ctx context.Context, p Publication) (b
             finished_at=clock_timestamp() WHERE id=$1`, id); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "DELETE FROM publication_targets WHERE build_id=$1", id)
-		changed = err == nil
-		return err
+		changed = true
+		return nil
 	})
 	return changed, err
+}
+
+// RejectReferrer releases only a definitively denied first PUT. A later
+// denial cannot rule out an earlier write whose receipt was lost.
+func (s *Store) RejectReferrer(ctx context.Context, p Publication) error {
+	return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE builds b SET publishing=false,
+            state='failed',finished_at=clock_timestamp(),error='registry denied Nydus manifest PUT'
+            WHERE id=$1 AND publishing AND options->>'referrer_digest'=$2 AND EXISTS (
+                SELECT 1 FROM execution_outputs o WHERE o.build_id=b.id AND o.stage='nydus'
+                AND o.phase='sending' AND o.send_count=1)`, p.ID, p.Referrer)
+		return err
+	})
 }

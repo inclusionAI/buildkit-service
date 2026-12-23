@@ -16,6 +16,8 @@ func (s *Store) RecoverMissingPush(ctx context.Context, p ExpiredPush, ended boo
 }
 
 type Publication struct {
+	// Referrer is the final digest. Digest identifies the private attempt.
+	Referrer                                 string
 	Conversion                               bool
 	ID, Stage, Source, Target, Digest, Phase string
 	Deadline                                 time.Time
@@ -30,8 +32,7 @@ func (s *Store) SealOutput(ctx context.Context, l *ExecutionLease, p Publication
 		if err != nil {
 			return err
 		}
-		// Digest conversions reserve the source reference across scopes until
-		// the untagged result is visible through the registry referrers API.
+		// Digest conversions always stage a private attempt before attaching the subject.
 		pinned := b.isConversion() && strings.Contains(l.Build.Image, "@")
 		if pinned && (p.Stage != "nydus" || p.Target != l.Build.Image) {
 			return errors.New("invalid referrer publication target")
@@ -73,13 +74,18 @@ func checkpointOutput(ctx context.Context, tx pgx.Tx, b *activeExecution, p Publ
 	return err
 }
 
-// NextPublication reserves the complete target set before either format is exposed.
+const publicationBuild = `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}',
+    COALESCE(options->>'referrer_digest','') FROM builds WHERE `
+
+const publicationOutput = "SELECT stage,source,target,digest,phase FROM execution_outputs WHERE build_id=$1 AND "
+
+// NextPublication reserves ordinary build targets. Conversions already own their input key.
 // A sending row survives process death. A confirmed missing tag can acquire a bounded retry.
 func (s *Store) NextPublication(ctx context.Context, scope string) (Publication, error) {
 	// A deferred or retired row consumed work. Scan a bounded batch before
 	// letting the executor sleep; the healthy direct path only claims its own ID.
 	for range 32 {
-		p, err := s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds WHERE entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
+		p, err := s.claimPublication(ctx, publicationBuild+`entry_scope=$1 AND (publishing OR publication_unknown) AND next_run_at<=clock_timestamp()
  ORDER BY next_run_at,id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED`, scope)
 		if !errors.Is(err, ErrNoExecution) || p.ID == "" {
 			return p, err
@@ -91,45 +97,46 @@ func (s *Store) NextPublication(ctx context.Context, scope string) (Publication,
 // PublicationForExecution continues the sealed generation without waiting for a queue scan.
 // The original lease has already been released. Both claim paths reserve the same targets.
 func (s *Store) PublicationForExecution(ctx context.Context, l *ExecutionLease) (Publication, error) {
-	return s.claimPublication(ctx, `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}' FROM builds
- WHERE id=$1 AND execution_generation=$2 AND publishing FOR NO KEY UPDATE`, l.Build.ID, l.Generation)
+	return s.claimPublication(ctx, publicationBuild+`id=$1 AND execution_generation=$2 AND publishing FOR NO KEY UPDATE`, l.Build.ID, l.Generation)
 }
 
 func (s *Store) claimPublication(ctx context.Context, query string, args ...any) (p Publication, err error) {
 	err = s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly, &p.Conversion); err != nil {
+		if err := tx.QueryRow(ctx, query, args...).Scan(&p.ID, &p.Deadline, &p.ReconcileOnly, &p.Conversion, &p.Referrer); err != nil {
 			return err
 		}
 		if p.ReconcileOnly {
 			if _, err := tx.Exec(ctx, "UPDATE builds SET next_run_at=clock_timestamp()+interval '30 seconds' WHERE id=$1", p.ID); err != nil {
 				return err
 			}
-			return tx.QueryRow(ctx, "SELECT stage,source,target,digest,phase FROM execution_outputs WHERE build_id=$1 AND phase='sending' LIMIT 1", p.ID).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
-		}
-		if _, err := tx.Exec(ctx, "UPDATE builds SET next_run_at=LEAST(deadline_at,clock_timestamp()+interval '2 seconds') WHERE id=$1", p.ID); err != nil {
-			return err
-		}
-		// An older publisher takes this key exclusively. New versions can share it.
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(1204437221,4)"); err != nil {
-			return err
-		}
-		// Reserve intersecting sets in the same lock order before checking their owners.
-		if _, err := tx.Exec(ctx, `WITH keys AS MATERIALIZED (
-			SELECT DISTINCT hashtextextended(target, 0) AS key FROM execution_outputs
-			WHERE build_id=$1 ORDER BY key
-		) SELECT pg_advisory_xact_lock(key) FROM keys ORDER BY key`, p.ID); err != nil {
-			return err
+			return tx.QueryRow(ctx, publicationOutput+"phase='sending' LIMIT 1", p.ID).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
 		}
 		var blocked, expired bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_outputs o JOIN publication_targets t USING(target) WHERE o.build_id=$1 AND t.build_id<>$1),clock_timestamp()>=$2`, p.ID, p.Deadline).Scan(&blocked, &expired); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE builds SET next_run_at=LEAST(deadline_at,clock_timestamp()+interval '2 seconds')
+			WHERE id=$1 RETURNING clock_timestamp()>=deadline_at`, p.ID).Scan(&expired); err != nil {
 			return err
+		}
+		if !p.Conversion {
+			// An older publisher takes this key exclusively. New versions can share it.
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(1204437221,4)"); err != nil {
+				return err
+			}
+			// Reserve intersecting sets in the same lock order before checking their owners.
+			if _, err := tx.Exec(ctx, `WITH keys AS MATERIALIZED (
+				SELECT DISTINCT hashtextextended(target, 0) AS key FROM execution_outputs
+				WHERE build_id=$1 ORDER BY key
+			) SELECT pg_advisory_xact_lock(key) FROM keys ORDER BY key`, p.ID); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_outputs o JOIN publication_targets t USING(target) WHERE o.build_id=$1 AND t.build_id<>$1),clock_timestamp()>=$2`, p.ID, p.Deadline).Scan(&blocked, &expired); err != nil {
+				return err
+			}
 		}
 		if expired {
 			// A PUT authorized before the deadline may still be returning.
 			// Keep the caller waiting for at most one send window. Only observe
 			// the already armed stage; never authorize a new PUT in this window.
-			err := tx.QueryRow(ctx, `SELECT stage,source,target,digest,phase FROM execution_outputs
-				WHERE build_id=$1 AND phase='sending' AND clock_timestamp() < $2::timestamptz + interval '45 seconds' LIMIT 1`, p.ID, p.Deadline).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
+			err := tx.QueryRow(ctx, publicationOutput+`phase='sending' AND clock_timestamp() < $2::timestamptz + interval '45 seconds' LIMIT 1`, p.ID, p.Deadline).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
 			if err == nil {
 				p.ReconcileOnly = true
 				_, err = tx.Exec(ctx, "UPDATE builds SET next_run_at=least(deadline_at+interval '45 seconds',clock_timestamp()+interval '2 seconds') WHERE id=$1", p.ID)
@@ -138,19 +145,29 @@ func (s *Store) claimPublication(ctx context.Context, query string, args ...any)
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
+			if p.Conversion {
+				// No sender can be armed after the deadline. Once its grace
+				// window closes, a new request must recheck the registry.
+				_, err = tx.Exec(ctx, `UPDATE builds SET publishing=false,state='failed',
+					finished_at=clock_timestamp(),error='conversion publication not confirmed before deadline'
+					WHERE id=$1`, p.ID)
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE builds SET publishing=false,next_run_at=clock_timestamp()+interval '2 seconds',publication_unknown=EXISTS(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending'),state='failed',finished_at=clock_timestamp(),error=CASE WHEN EXISTS(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending') THEN 'publication outcome unknown; target quarantined' ELSE 'publication deadline exceeded' END WHERE id=$1`, p.ID); err != nil {
 				return err
 			}
 			_, err = tx.Exec(ctx, `DELETE FROM publication_targets WHERE build_id=$1 AND NOT EXISTS(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending')`, p.ID)
 			return err
 		}
-		if blocked {
-			return nil
+		if !p.Conversion {
+			if blocked {
+				return nil
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO publication_targets SELECT target,build_id FROM execution_outputs WHERE build_id=$1 ON CONFLICT DO NOTHING", p.ID); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(ctx, "INSERT INTO publication_targets SELECT target,build_id FROM execution_outputs WHERE build_id=$1 ON CONFLICT DO NOTHING", p.ID); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, "SELECT stage,source,target,digest,phase FROM execution_outputs WHERE build_id=$1 AND phase<>'verified' ORDER BY stage DESC LIMIT 1", p.ID).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
+		return tx.QueryRow(ctx, publicationOutput+"phase<>'verified' ORDER BY stage DESC LIMIT 1", p.ID).Scan(&p.Stage, &p.Source, &p.Target, &p.Digest, &p.Phase)
 	})
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && p.Stage == "") {
 		err = ErrNoExecution
@@ -164,10 +181,10 @@ func (s *Store) AdvancePublication(ctx context.Context, p Publication, verified 
 	changed := false
 	err := s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var id string
-		var unknown bool
-		err := tx.QueryRow(ctx, `SELECT id,publication_unknown FROM builds WHERE id=$1 AND
+		var unknown, conversion bool
+		err := tx.QueryRow(ctx, `SELECT id,publication_unknown,options @> '{"conversion":true}' FROM builds WHERE id=$1 AND
 			(publication_unknown OR (publishing AND (deadline_at>clock_timestamp() OR
-			($2 AND $3='sending' AND deadline_at+interval '45 seconds'>clock_timestamp())))) FOR NO KEY UPDATE`, p.ID, verified, p.Phase).Scan(&id, &unknown)
+			($2 AND $3='sending' AND deadline_at+interval '45 seconds'>clock_timestamp())))) FOR NO KEY UPDATE`, p.ID, verified, p.Phase).Scan(&id, &unknown, &conversion)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -195,10 +212,18 @@ func (s *Store) AdvancePublication(ctx context.Context, p Publication, verified 
 			tag, err := tx.Exec(ctx, `UPDATE execution_outputs o SET phase='sending',
 				send_count=send_count+1,send_after=clock_timestamp()+interval '45 seconds'
 				WHERE build_id=$1 AND stage=$2 AND phase=$3 AND digest=$4
-				AND EXISTS (SELECT 1 FROM publication_targets t WHERE t.target=o.target AND t.build_id=o.build_id)
+				AND ($5 OR EXISTS (SELECT 1 FROM publication_targets t WHERE t.target=o.target AND t.build_id=o.build_id))
 				AND (phase='selected' OR (phase='sending' AND send_count BETWEEN 1 AND 2 AND send_after<=clock_timestamp()))`,
-				id, p.Stage, p.Phase, p.Digest)
+				id, p.Stage, p.Phase, p.Digest, conversion)
 			changed = err == nil && tag.RowsAffected() == 1
+			if changed && conversion && strings.Contains(p.Target, "@") {
+				// Save only this attempt's final digest for lost-receipt recovery.
+				tag, err = tx.Exec(ctx, `UPDATE builds SET options=jsonb_set(options,'{referrer_digest}',to_jsonb($2::text))
+					WHERE id=$1 AND $2<>'' AND (NOT options ? 'referrer_digest' OR options->>'referrer_digest'=$2)`, id, p.Referrer)
+				if err == nil && tag.RowsAffected() != 1 {
+					return errors.New("changed or missing conversion referrer digest")
+				}
+			}
 			return err
 		}
 		tag, err := tx.Exec(ctx, "UPDATE execution_outputs SET phase=$5 WHERE build_id=$1 AND stage=$2 AND phase=$3 AND digest=$4", id, p.Stage, p.Phase, p.Digest, next)
@@ -220,7 +245,7 @@ func (s *Store) AdvancePublication(ctx context.Context, p Publication, verified 
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 1 {
+		if !conversion && tag.RowsAffected() == 1 {
 			_, err = tx.Exec(ctx, "DELETE FROM publication_targets WHERE build_id=$1", id)
 		}
 		return err
@@ -287,13 +312,13 @@ type ExpiredPush struct {
 func (s *Store) ExpiredPush(ctx context.Context, scope string) (p ExpiredPush, err error) {
 	err = s.pool.QueryRow(ctx, `WITH pick AS (
  SELECT b.id,e.export_error IN ($2,$3,$4) AS gateway, COALESCE(e.export_error NOT IN ($2,$3,$4) AND e.manifest_missing_since<=clock_timestamp()-interval '15 seconds',false) AS check_worker FROM builds b JOIN execution_solves e ON e.build_id=b.id AND e.generation=b.execution_generation
- WHERE b.push AND b.entry_scope=$1 AND b.execution_owner IS NOT NULL AND b.lease_until<=clock_timestamp()
+ WHERE b.push AND (NOT $5 OR `+digestConversionSQL+`) AND b.entry_scope=$1 AND b.execution_owner IS NOT NULL AND b.lease_until<=clock_timestamp()
  AND b.next_run_at<=clock_timestamp() AND b.cancel_requested_at IS NULL AND b.deadline_at>clock_timestamp() AND e.finished_at IS NULL
  ORDER BY b.next_run_at,b.id LIMIT 1 FOR NO KEY UPDATE OF b SKIP LOCKED
  ), claimed AS (UPDATE builds b SET next_run_at=clock_timestamp()+CASE WHEN pick.gateway THEN interval '15 seconds'+random()*interval '15 seconds' WHEN pick.check_worker THEN interval '16 seconds' ELSE interval '3 seconds' END FROM pick WHERE b.id=pick.id
  RETURNING b.id,execution_generation,COALESCE(NULLIF(routed_target,''),image) AS image,worker_addr,pick.check_worker)
  SELECT c.id,c.image,e.stage,e.solve_ref,c.execution_generation,c.worker_addr,COALESCE(e.observed_worker,''),
- c.check_worker, EXISTS (SELECT 1 FROM execution_attempts a JOIN executor_retired_workers r ON r.uid=a.worker WHERE a.build_id=c.id AND a.generation=c.execution_generation) FROM claimed c JOIN execution_solves e ON e.build_id=c.id AND e.generation=c.execution_generation AND e.finished_at IS NULL`, scope, ExportRegistryGateway, ExportRegistryInternal, ExportRegistryTimeout).Scan(&p.ID, &p.Image, &p.Stage, &p.Ref, &p.Generation, &p.Addr, &p.ObservedWorker, &p.CheckWorker, &p.RetiredWorker)
+ c.check_worker, EXISTS (SELECT 1 FROM execution_attempts a JOIN executor_retired_workers r ON r.uid=a.worker WHERE a.build_id=c.id AND a.generation=c.execution_generation) FROM claimed c JOIN execution_solves e ON e.build_id=c.id AND e.generation=c.execution_generation AND e.finished_at IS NULL`, scope, ExportRegistryGateway, ExportRegistryInternal, ExportRegistryTimeout, s.directPush).Scan(&p.ID, &p.Image, &p.Stage, &p.Ref, &p.Generation, &p.Addr, &p.ObservedWorker, &p.CheckWorker, &p.RetiredWorker)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNoExecution
 	}
