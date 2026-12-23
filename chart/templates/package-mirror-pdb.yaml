@@ -29,8 +29,26 @@ spec:
       {{- include "buildkit-service.packageMirror.gitSelectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: git
 {{- end }}
+{{- if .Values.packageMirror.maven.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maven
+spec:
+  maxUnavailable: {{ get $pdb "maxUnavailable" | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: maven
+{{- end }}
 {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray -}}
 {{- range $selectedMirrors }}
+{{- if not .shareWith }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -46,5 +64,6 @@ spec:
     matchLabels:
       {{- include "buildkit-service.packageMirror.registrySelectorLabels" $ | nindent 6 }}
       app.kubernetes.io/component: {{ .serviceName }}
+{{- end }}
 {{- end }}
 {{- end }}

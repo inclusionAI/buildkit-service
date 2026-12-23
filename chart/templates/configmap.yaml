@@ -2,30 +2,18 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "buildkit-service.fullname" . }}-buildkitd
+  name: {{ .Values.buildkitdConfig.configMapName | default (printf "%s-buildkitd" (include "buildkit-service.fullname" .)) }}
   namespace: {{ include "buildkit-service.namespace" . }}
   labels:
     {{- include "buildkit-service.labels" . | nindent 4 }}
 data:
   {{- with .Values.buildkitdConfig.cniConfig }}
   cni.json: |
-    {{- toPrettyJson . | nindent 4 }}
+{{ . | toPrettyJson | indent 4 }}
   {{- end }}
   buildkitd.toml: |
-    {{- if .Values.observability.workerMetrics.enabled }}
-    [grpc]
-      debugAddress = "0.0.0.0:{{ .Values.observability.workerMetrics.port }}"
-    {{- end }}
-    {{- if .Values.observability.tracing.enabled }}
-    [log]
-      format = "json"
-    {{- end }}
     {{- $mirrorNamespace := include "buildkit-service.packageMirror.namespace" . }}
-    {{- $selectedMirrors := list }}
-    {{- /* Upgrades that reuse older release values can omit this setting. */}}
-    {{- if ne .Values.buildkitdConfig.usePackageMirrorRegistries false }}
-    {{- $selectedMirrors = include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
-    {{- end }}
+    {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
     {{- range $index, $entry := $selectedMirrors }}
     {{- if not $entry.host }}
     {{- fail (printf "selected registry mirror[%d].host is required" $index) }}
@@ -78,9 +66,6 @@ data:
     [worker.oci]
       {{- if hasKey . "gc" }}
       gc = {{ .gc }}
-      {{- end }}
-      {{- with .defaultCgroupParent }}
-      defaultCgroupParent = {{ . | quote }}
       {{- end }}
       {{- with .networkMode }}
       networkMode = {{ . | quote }}

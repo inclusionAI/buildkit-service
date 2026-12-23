@@ -1,15 +1,17 @@
-namespaceOverride: buildkit-service
+namespaceOverride: ""
 
-# Image built from chart/images/buildkit/Dockerfile: the upstream Nydus-enabled
-# BuildKit image plus buildctl-daemon, buildctl-batch and CNI plugins. It backs
-# both the buildkitd worker below and buildctlDaemon.image. Replace it with a
-# plain BuildKit image only if you also disable buildkitdConfig CNI settings.
-image: ghcr.io/inclusionai/buildkit-service/buildctl-daemon:latest
+# Set workerImage to "" only when image also supplies buildkitd.
+workerImage: moby/buildkit:v0.35.2
+defaultImageType: oci
 
+# Service binaries for the standalone API and batch runner.
+image: registry.example.com/buildkit-service/buildkit:dev
 
 imagePullSecrets:
-  create: true
-  name: buildkit-registry
+  create: false
+  name: ""
+  # Optional second namespace for a batch runner using the same registry.
+  batchNamespace: ""
 
 # Master switch for all BuildKit-side workloads (buildkitd Deployment/Service,
 # image-pull Secret, buildkitd.toml ConfigMap, buildctl-daemon and the buildkitd
@@ -17,17 +19,19 @@ imagePullSecrets:
 # package mirror from this chart, e.g.:
 #   helm upgrade --install package-mirror ./chart \
 #     --namespace package-mirror --create-namespace \
-#     --set buildkit.enabled=false
-# packageMirror.enabled (default true) independently gates the package mirror.
+#     --set buildkit.enabled=false,packageMirror.enabled=true
+# packageMirror.enabled (default false) independently gates the package mirror.
 buildkit:
   enabled: true
+
+# Optional redirect hosts shared by all registry checks. Prefer tokenHosts on
+# individual registry entries when the trust applies to just one registry.
+registryCheckExtraHosts: []
 
 registries:
   # Add a new image registry here once. The chart derives docker auth,
   # buildkitd registry mirror config and package-mirror registry resources from
-  # this section. Any OCI registry works: Docker Hub, ghcr.io, Harbor, or a
-  # cloud-hosted registry (Alibaba Cloud ACR, AWS ECR, Google Artifact
-  # Registry, Azure ACR, ...).
+  # this section.
   - name: dockerhub
     host: docker.io
     authHost: https://index.docker.io/v1/
@@ -39,50 +43,29 @@ registries:
     mirror:
       serviceName: registry-dockerhub
       always: true
-      enabled: true
-  # Example of a private registry entry:
-  # - name: my-registry
+      enabled: false
+      # Enable autoExpand only on clusters with the StorageAutoScalerPolicy CRD.
+  # To mirror another registry, supply the complete list in your values file.
+  # - name: private
   #   host: registry.example.com
-  #   # Cross-host Bearer token endpoints, if the registry uses a separate
-  #   # auth service (for example dockerauth.<region>.aliyuncs.com for ACR).
-  #   tokenHosts:
-  #     - auth.registry.example.com
   #   remoteUrl: https://registry.example.com
   #   mirror:
-  #     serviceName: registry-my-registry
+  #     serviceName: registry-private
   #     enabled: true
-  #     # Create a mirror even when this registry does not host a chart image.
-  #     always: true
 
-# Optional buildkitd.toml for worker settings and Dockerfile FROM pulls.
+# Optional buildkitd.toml. Enable to configure registry mirrors used by
+# Dockerfile FROM pulls. Mirror strings must not include http:// or https://;
+# set per-mirror scheme via registryConfigs (for example http=true for the
+# package-mirror registry Service).
 buildkitdConfig:
+  configMapName: ""
   enabled: true
   path: /etc/buildkit/buildkitd.toml
-  # Generate routes to chart-managed registry mirror Services. Keep this true
-  # when the mirror runs in a separate release. Set it to false for a BuildKit
-  # installation without those Services. Manual registry entries still apply.
-  usePackageMirrorRegistries: true
-  # CNI network configuration for build containers, rendered as a cni.json key
-  # in the buildkitd ConfigMap (mounted next to buildkitd.toml under
-  # /etc/buildkit). Build steps then run in an isolated bridge network instead
-  # of sharing the buildkitd pod network. Requires CNI plugins in the worker
-  # image (the default image ships them). Change ipam.subnet if it collides
-  # with a cluster network, or set this to {} together with the worker.oci CNI
-  # keys below to fall back to host networking.
-  cniConfig:
-    bridge: buildkit0
-    cniVersion: 0.4.0
-    forceAddress: false
-    hairpinMode: true
-    ipMasq: true
-    ipam:
-      subnet: 172.30.0.0/16
-      type: host-local
-    isDefaultGateway: true
-    name: buildkit
-    type: bridge
-  # Manual entries for upstreams and mirrors. Omit the scheme from mirror
-  # addresses and use registryConfigs to specify HTTP or custom TLS settings.
+  # Optional CNI network definition. When non-empty, the chart renders it as
+  # cni.json and mounts it at worker.oci.cniConfigPath.
+  cniConfig: {}
+  # Extra manual entries. Mirrors for registries are rendered
+  # automatically.
   registryMirrors: []
   registryConfigs: []
   system:
@@ -90,20 +73,20 @@ buildkitdConfig:
   worker:
     oci:
       gc: true
-      # CNI networking for build steps; clear these to use host networking.
-      networkMode: cni
-      cniConfigPath: /etc/buildkit/cni.json
-      cniBinaryPath: /usr/lib/cni
-      cniPoolSize: 16
-      # Optional executor cgroup parent; validate resource attribution before setting.
-      defaultCgroupParent: ""
+      # Empty preserves BuildKit's current auto-detection behavior. Set to
+      # cni together with the CNI fields below to isolate concurrent RUN
+      # vertices in separate network namespaces.
+      networkMode: ""
+      cniConfigPath: ""
+      cniBinaryPath: ""
+      cniPoolSize: 0
       # gckeepstorage is the default BuildKit GC storage target in MB. Keep it
       # well below volumes[].lib-buildkit.emptyDir.sizeLimit so short bursts do
       # not make kubelet evict buildkitd before BuildKit GC can prune cache.
-      gcKeepStorageMB: 409600
+      gcKeepStorageMB: 10240
       gcPolicies:
         # Keep short-lived source/cache-mount/git checkout records small.
-        - keepBytes: 32212254720 # 30GiB
+        - keepBytes: 1073741824 # 1GiB
           keepDuration: 86400 # 24h
           filters:
             - type==source.local
@@ -111,13 +94,14 @@ buildkitdConfig:
             - type==source.git.checkout
         # Global cache ceiling for all records.
         - all: true
-          keepBytes: 429496729600 # 400GiB
+          keepBytes: 10737418240 # 10GiB
 
 # Cache-usage exporter sidecar for each buildkitd pod. buildkitd in this fork
-# supplies storage gauges alongside native BuildKit build metrics. Size is measured directly
+# exposes no cumulative build/cache metrics, so cache size is measured directly
 # from the lib-buildkit volume and surfaced via a headless metrics Service that
 # the metrics-aggregator scrapes per pod.
 buildkitdCacheMetrics:
+  configMapName: ""
   enabled: true
   image:
     repository: python
@@ -129,8 +113,6 @@ buildkitdCacheMetrics:
   # Directory measured for used bytes; total bytes comes from its filesystem.
   cacheDir: /var/lib/buildkit
   dirStatsTtlSeconds: 60
-  # Explicit cache budget in bytes; zero omits the budget metric (unknown).
-  cacheLimitBytes: 0
   resources:
     limits:
       cpu: "250m"
@@ -165,16 +147,9 @@ metricsAggregator:
 buildctlDaemon:
   enabled: true
   replicas: 1
-  # Image built from chart/images/buildkit/Dockerfile. It layers
-  # buildctl-daemon, buildctl-batch and CNI plugins on top of the Nydus-enabled
-  # BuildKit image, so it can also serve as a CNI-capable worker `image`.
-  image: ghcr.io/inclusionai/buildkit-service/buildctl-daemon:latest
-  imagePullPolicy: IfNotPresent
-  buildkitdAddr: tcp://buildkit-service.buildkit-service.svc:9094
-  buildkitTLS:
-    enabled: false
-    secretName: ""
-    serverName: ""
+  # Empty uses the top-level service image.
+  image: ""
+  buildkitdAddr: "" # Discover the worker Service in this namespace.
   listen: 0.0.0.0:8080
   workDir: /tmp/buildctl-daemon
   # Requests that omit the optional `mode` form field keep the legacy API and
@@ -182,45 +157,45 @@ buildctlDaemon:
   # scheduler exactly. To enable independent queues, configure for example:
   # modes:
   #   default_mode:
-  #     concurrency: 200
+  #     concurrency: 2
   #     routingEnabled: false
-  #   routing_mode:
-  #     concurrency: 400
+  #   routed:
+  #     schedulingPolicy: base_image
+  #     concurrency: 4
   #     routingEnabled: true
   defaultMode: default_mode
   modes: {}
   # Registry prefixes used by modes with routingEnabled=true (2-32 unique
-  # entries). Rendezvous hashing selects one prefix using the complete
-  # source-context SHA-256, sharding pushes across registries. Keep this empty
-  # until explicit modes and the registry pool are ready for rollout. Example:
-  # routingTargets:
-  #   - registry-a.example.com/myorg
-  #   - registry-b.example.com/myorg
-  routingTargets: []
+  # entries), for example registry.example.com/team. Rendezvous hashing selects
+  # one prefix using the complete source-context SHA-256. Keep this empty until
+  # explicit modes and the registry pool are configured.
+  acrRoutingTargets: []
   # HTTPS hosts used by the routing registries' Bearer challenges. The image
-  # checker reuses routingTargets as its registry allowlist and the existing
+  # checker reuses acrRoutingTargets as its registry allowlist and the existing
   # Docker auth Secret for credentials; shared token hosts are listed once.
   registryTokenHosts: []
+  # Optional complete replacement of derived check rules for this entry.
+  # Map each registry to a list including itself and its trusted endpoints.
+  registryCheckHostRules: {}
+  # With schedulingPolicy: base_image, spread builds of this tagged base by context.
+  # Leave empty to use normal base image affinity for all images.
+  sharedBaseImage: ""
+  # Optional Go runtime soft memory limit for the daemon.
+  goMemLimit: ""
   keepTTL: 2h
   maxLogBytes: 1048576
-  maxRequestBytes: 1073741824
-  maxExtractedBytes: 8589934592
-  maxArchiveFiles: 200000
-  maxRetainedTasks: 2000
-  maxWorkDirBytes: 429496729600
-  uploadReadTimeout: 10m
   addrConcurrency: 5
   # Global cap on builds running concurrently across ALL buildkitd addresses;
   # extra tasks stay queued until a slot frees. Protects shared dependencies
   # (registry mirrors, upstream registries) from burst submissions. 0 disables
   # the global limit (per-address addrConcurrency still applies).
-  maxConcurrency: 600
+  maxConcurrency: 100
   registryCheckTimeout: 30s
   registryCheckConcurrency: 32
   # Docker config Secret used by build and HEAD image registry authentication.
   # Defaults to imagePullSecrets.name; set explicitly when imagePullSecrets is a list.
   registryAuthSecretName: ""
-  rlimitNoFile: 1048576
+  rlimitNoFile: 0
   pprof:
     enabled: false
     listen: 0.0.0.0:6060
@@ -228,9 +203,11 @@ buildctlDaemon:
     port: 6060
     protocol: TCP
   auth:
-    # Bearer token required by the HTTP API. REQUIRED: set your own random
-    # secret at install time, for example:
-    #   --set buildctlDaemon.auth.token=$(openssl rand -hex 32)
+    # Supply a Secret with a nonempty "token" key in the daemon namespace.
+    # If unset, the name defaults to <daemon-name>-token.
+    existingSecret: ""
+    # For deployments that inject a token at install time, Helm can manage the
+    # Secret instead. Never commit this value or set both options.
     token: ""
   container:
     name: buildctl-daemon
@@ -239,10 +216,7 @@ buildctlDaemon:
     portName: http
     port: 8080
     protocol: TCP
-    securityContext:
-      capabilities:
-        add:
-          - SYS_RESOURCE
+    securityContext: {}
     livenessProbe:
       failureThreshold: 3
       initialDelaySeconds: 10
@@ -261,8 +235,6 @@ buildctlDaemon:
     targetPort: http
     protocol: TCP
   publicService:
-    # Disabled by default: the API uses Bearer authentication but does not
-    # terminate TLS. Prefer port-forwarding or an HTTPS ingress/reverse proxy.
     enabled: false
     name: buildctl-daemon-public
     type: LoadBalancer
@@ -270,20 +242,12 @@ buildctlDaemon:
     targetPort: http
     protocol: TCP
     externalTrafficPolicy: Cluster
-    # Cloud-specific LoadBalancer annotations, for example:
-    #   AWS:           service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
-    #   Alibaba Cloud: service.beta.kubernetes.io/alibaba-cloud-loadbalancer-type: "nlb"
-    #   GCP:           cloud.google.com/l4-rbs: "enabled"
     annotations: {}
   resources:
-    limits:
-      cpu: "16"
-      memory: 32Gi
-      ephemeral-storage: 500Gi
     requests:
-      cpu: "8"
-      memory: 16Gi
-      ephemeral-storage: 200Gi
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 1Gi
   podSecurityContext: {}
   podAnnotations: {}
   podLabels: {}
@@ -294,17 +258,14 @@ buildctlDaemon:
 # the real BuildKit cluster. It is disabled by default and uses a distinct Pod
 # component label, so the production daemon Services never select canary Pods.
 buildctlDaemonCanary:
+  enableResultPromotion: false
   enabled: false
   replicas: 1
   # Required for a real rollout. Keep the production image unchanged and point
   # this field at an immutable canary tag containing the candidate binary.
   image: ""
   imagePullPolicy: IfNotPresent
-  buildkitdAddr: tcp://buildkit-service.buildkit-service.svc:9094
-  buildkitTLS:
-    enabled: false
-    secretName: ""
-    serverName: ""
+  buildkitdAddr: "" # Discover the worker Service in this namespace.
   listen: 0.0.0.0:8080
   workDir: /tmp/buildctl-daemon-canary
   defaultMode: default_mode
@@ -313,26 +274,25 @@ buildctlDaemonCanary:
   #   default_mode:
   #     concurrency: 1
   #     routingEnabled: false
-  #   routing_mode:
+  #   routed:
+  #     schedulingPolicy: base_image
   #     concurrency: 1
   #     routingEnabled: true
   modes: {}
+  sharedBaseImage: ""
   # Same registry-prefix format and Rendezvous routing as buildctlDaemon.
-  routingTargets: []
+  acrRoutingTargets: []
   registryTokenHosts: []
+  # Optional complete replacement of derived check rules for this entry.
+  # Map each registry to a list including itself and its trusted endpoints.
+  registryCheckHostRules: {}
   keepTTL: 2h
   maxLogBytes: 1048576
-  maxRequestBytes: 536870912
-  maxExtractedBytes: 4294967296
-  maxArchiveFiles: 100000
-  maxRetainedTasks: 20
-  maxWorkDirBytes: 2147483648
-  uploadReadTimeout: 5m
   addrConcurrency: 1
   maxConcurrency: 2
   registryCheckTimeout: 30s
   registryCheckConcurrency: 4
-  rlimitNoFile: 65536
+  rlimitNoFile: 0
   # Empty values reuse the production daemon token and registry-auth Secrets.
   tokenSecretName: ""
   registryAuthSecretName: ""
@@ -343,10 +303,7 @@ buildctlDaemonCanary:
     portName: http
     port: 8080
     protocol: TCP
-    securityContext:
-      capabilities:
-        add:
-          - SYS_RESOURCE
+    securityContext: {}
     livenessProbe:
       failureThreshold: 3
       initialDelaySeconds: 10
@@ -372,34 +329,17 @@ buildctlDaemonCanary:
     targetPort: http
     protocol: TCP
     externalTrafficPolicy: Cluster
-    # Cloud-specific LoadBalancer annotations; see buildctlDaemon.publicService.
     annotations: {}
   resources:
-    limits:
-      cpu: "4"
-      memory: 8Gi
-      ephemeral-storage: 100Gi
     requests:
-      cpu: "500m"
-      memory: 1Gi
-      ephemeral-storage: 10Gi
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 1Gi
   podSecurityContext: {}
   podAnnotations: {}
   podLabels: {}
-  tolerations:
-    - key: owner
-      operator: Equal
-      value: buildkitd
-      effect: NoSchedule
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: owner
-                operator: In
-                values:
-                  - buildkitd
+  tolerations: []
+  affinity: {}
 
 service:
   type: ClusterIP
@@ -436,6 +376,7 @@ container:
     successThreshold: 1
     timeoutSeconds: 3
   livenessProbe:
+    enabled: true
     failureThreshold: 3
     initialDelaySeconds: 15
     periodSeconds: 20
@@ -448,18 +389,13 @@ container:
     successThreshold: 1
     timeoutSeconds: 3
 
-# buildkitd deliberately has no cpu/memory limits by default: builds are
-# bursty and the worker should use whatever the node offers. Size
-# ephemeral-storage for the BuildKit cache plus in-flight build scratch space.
 resources:
-  limits:
-    ephemeral-storage: 1024Gi
   requests:
-    ephemeral-storage: 1024Gi
+    cpu: 250m
+    memory: 512Mi
+    ephemeral-storage: 2Gi
 podSecurityContext: {}
-
 tolerations: []
-
 affinity: {}
 
 scheduling:
@@ -470,7 +406,7 @@ volumes:
     emptyDir: {}
   - name: lib-buildkit
     emptyDir:
-      sizeLimit: 900Gi
+      sizeLimit: 20Gi
 
 volumeMounts:
   - name: run-buildkit
@@ -479,21 +415,18 @@ volumeMounts:
     mountPath: /var/lib/buildkit
 
 deployment:
-  # Worker fleet size. Each replica owns a private cache volume, so scale this
-  # with build concurrency rather than expecting a shared warm cache.
-  replicas: 20
+  exposeServices: true
+  selectorLabels: {}
+  nodeSelector: {}
+  topologySpreadConstraints: []
+  replicas: 1
   progressDeadlineSeconds: 600
   revisionHistoryLimit: 10
-  # No surge: buildkitd pods are privileged and hold large cache volumes, so a
-  # surge pod would double per-node disk demand during rollouts.
-  # maxUnavailable must stay above the number of replicas that are expected to
-  # be permanently unschedulable (for example when the fleet is intentionally
-  # sized slightly above node capacity), otherwise a rollout deadlocks.
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 3
+      maxSurge: 25%
+      maxUnavailable: 25%
 
 podAnnotations: {}
 podLabels: {}
@@ -505,18 +438,22 @@ terminationMessagePath: /dev/termination-log
 terminationMessagePolicy: File
 
 packageMirror:
-  enabled: true
-  namespaceOverride: package-mirror
-
-  networkPolicy:
-    # Opt-in ingress NetworkPolicy. When enabled it admits clients from the
-    # package-mirror namespace itself plus allowedNamespaces. Leave disabled
-    # until every consumer namespace is enumerated, or cross-namespace
-    # clients (for example batch build runner Pods) lose cache access.
+  # Enable the mirror first. Worker routing is separately opt-in.
+  ecrReuse:
     enabled: false
-    # BuildKit build containers originate from the build service namespace.
-    allowedNamespaces:
-      - buildkit-service
+    replicas: 2
+    image: python:3.12-slim
+    # HTTP host[:port] of the private registry cache. Required for acr/ targets.
+    acrCache: ""
+    imageMappings: {}
+    # Legacy upgrade inputs only. Do not mix with imageMappings.
+    repositories: []
+    acrRepositories: {}
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {cpu: "2", memory: 1Gi}
+  enabled: false
+  namespaceOverride: package-mirror
   
   nameOverride: ""
   fullnameOverride: ""
@@ -524,36 +461,27 @@ packageMirror:
   imagePullSecrets: []
   
   deployment:
-    # Multiple replicas shard clients via Service sessionAffinity=ClientIP. Each
-    # replica has its own local cache; this is intended for high-concurrency load
-    # distribution rather than shared warm-cache efficiency.
-    replicaCount: 20
-    # Caches are per-pod emptyDir, so RollingUpdate can keep the service
-    # available while Pods are replaced.
+    # ClientIP affinity keeps each client on one replica while its cache is warm.
+    replicaCount: 1
+    # Rolling updates work with per-Pod ephemeral caches.
     strategy:
       type: RollingUpdate
       rollingUpdate:
         maxUnavailable: 25%
         maxSurge: 25%
-    # Annotations applied only to the main pip/npm/apt-yum Deployment. Keep
-    # node-autoscaler hints here so standalone git and registry Pods are not
-    # changed with the main workload.
-    podAnnotations:
-      cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-    # Main-Deployment-only scheduling overrides. When empty, the legacy
-    # packageMirror.nodeSelector/tolerations values below remain the fallback.
-    # Use these fields to target an autoscaled node pool without moving the
-    # standalone git or registry workloads.
-    nodeSelector: {}
-    tolerations: []
 
-  # Horizontal scaling is intentionally limited to the main package-mirror
-  # Deployment. Standalone git and registry mirrors keep their own replica and
-  # storage lifecycle because they are disk/cache constrained workloads.
+  # Slow scale-down preserves warm emptyDir caches during short traffic lulls.
   autoscaling:
     enabled: false
-    minReplicas: 20
-    maxReplicas: 40
+    minReplicas: 1
+    maxReplicas: 4
+    metrics:
+      - container: pip
+        averageValue: 400m
+      - container: npm
+        averageValue: 500m
+      - container: apt-yum
+        averageValue: 500m
     behavior:
       scaleUp:
         stabilizationWindowSeconds: 0
@@ -567,37 +495,21 @@ packageMirror:
             periodSeconds: 60
       scaleDown:
         stabilizationWindowSeconds: 1800
-        selectPolicy: Max
+        selectPolicy: Min
         policies:
           - type: Percent
-            value: 25
+            value: 10
             periodSeconds: 300
-    # HPA selects the largest replica recommendation across these six
-    # per-container metrics. Memory uses an absolute working-set target so one
-    # memory-heavy backend cannot be hidden by low usage in another container.
-    metrics:
-      pip:
-        cpu:
-          averageUtilization: 65
-        memory:
-          averageValue: 1536Mi
-      npm:
-        cpu:
-          averageUtilization: 65
-        memory:
-          averageValue: 6Gi
-      aptYum:
-        cpu:
-          averageUtilization: 65
-        memory:
-          averageValue: 3Gi
+          - type: Pods
+            value: 1
+            periodSeconds: 300
 
   podDisruptionBudget:
-    enabled: false
+    enabled: true
     maxUnavailable: 1
 
   topologySpread:
-    enabled: false
+    enabled: true
     maxSkew: 1
     topologyKey: kubernetes.io/hostname
     whenUnsatisfiable: ScheduleAnyway
@@ -606,26 +518,14 @@ packageMirror:
   # not set. For production sizing, prefer pip.resources / npm.resources /
   # aptYum.resources below.
   resources:
-    requests:
-      cpu: "2"
-      memory: 3Gi
-      ephemeral-storage: 40Gi
     limits:
-      cpu: "2"
-      memory: 3Gi
-      ephemeral-storage: 40Gi
+      cpu: "1"
+      memory: 1Gi
+      ephemeral-storage: 4Gi
   
   tolerations: []
-  
-  # apt/pip/npm (and registry) main pods. Pinned to the package-mirror node pool.
-  # A required pod anti-affinity keeps them OFF any node already running a git
-  # mirror pod (component=git), so the git cache's eviction/churn I/O
-  # can never starve the apt-yum container sharing a node's disk. This is a pure
-  # pod-anti-affinity partition: no node labels and no hard-coded node names, so
-  # it self-adjusts as the node pool changes. Paired with git.affinity's mirror
-  # rule below (git avoids apt nodes), the two workloads stay on disjoint nodes.
   affinity: {}
-  
+
   # One Service per cache backend, so each gets its own DNS name:
   #   pip.<ns>.svc.cluster.local / npm.<ns>.svc.cluster.local /
   #   apt-yum.<ns>.svc.cluster.local / git.<ns>.svc.cluster.local
@@ -637,10 +537,6 @@ packageMirror:
     # if you ever scale up it keeps a client's requests cache-coherent so apt/yum
     # downloads don't fail with "File has unexpected size / Mirror sync in progress".
     sessionAffinity: ClientIP
-    # Applied only to the main pip/npm/apt-yum/apk Services. A bounded affinity
-    # window keeps caches warm without pinning clients to a removed Pod for the
-    # Kubernetes default three-hour timeout.
-    sessionAffinityTimeoutSeconds: 900
   
   # pip cache, served by proxpi.
   pip:
@@ -659,24 +555,17 @@ packageMirror:
       timeoutSeconds: 120
       gracefulTimeoutSeconds: 30
     resources:
-      requests:
-        cpu: "1"
-        memory: 2Gi
-        ephemeral-storage: 30Gi
       limits:
         cpu: "1"
-        memory: 2Gi
-        ephemeral-storage: 30Gi
+        memory: 1Gi
+        ephemeral-storage: 4Gi
     env:
-      # Upstream PyPI index. Point at a geographically close mirror if needed.
       indexUrl: https://pypi.org/simple/
       extraIndexUrls: []
       extraIndexTtls: []
       indexTtlSeconds: 1800
-      # Keep cacheSize WELL below the cache-pip emptyDir sizeLimit / ephemeral
-      # limit: proxpi evicts lazily and index/tmp files are not counted, so
-      # cacheSize == sizeLimit risks kubelet eviction.
-      cacheSize: "17179869184"
+      # Reserve space for indexes and temporary files outside the cache budget.
+      cacheSize: "2147483648"
       disableIndexSslVerification: false
       downloadTimeoutSeconds: 2
       connectTimeoutSeconds: 3.1
@@ -696,14 +585,6 @@ packageMirror:
       timeoutSeconds: 5
       failureThreshold: 3
       successThreshold: 1
-    startupProbe:
-      enabled: true
-      path: /health
-      initialDelaySeconds: 0
-      periodSeconds: 10
-      timeoutSeconds: 5
-      failureThreshold: 30
-      successThreshold: 1
   
   # npm cache, served by verdaccio acting as a transparent proxy to the upstream registry.
   npm:
@@ -714,37 +595,32 @@ packageMirror:
       pullPolicy: IfNotPresent
     portName: npm
     port: 4873
+    metricsPort: 4874
     protocol: TCP
+    gc:
+      enabled: false
+      maxBytes: 0
+      targetRatio: 0.85
     env:
-      # Upstream npm registry. Point at a geographically close mirror if needed.
       upstreamUrl: https://registry.npmjs.org/
       # Upstream fetch timeout / retry knobs passed to verdaccio uplink config.
       maxAgeMinutes: 120
       fetchTimeout: 30s
       maxFails: 2
       failTimeout: 5m
-      # Compatibility setting for existing deployments. Real size-based GC is
-      # controlled by npm.gc below and enforced by the cache-gc sidecar.
-      cacheMaxSize: 68719476736
-      nodeOptions: --max-old-space-size=6144
+      # Size-based eviction is configured under npm.gc.
+      cacheMaxSize: 2147483648
+      nodeOptions: --max-old-space-size=768
     gc:
       enabled: true
       # Keep below persistence.emptyDir.npmSizeLimit / npm ephemeral-storage.
-      # Keep this below npm ephemeral-storage and emptyDir limits. The sidecar
-      # compacts down to targetRatio * maxBytes.
-      # The sidecar deletes oldest cache files once usage crosses this high-water
-      # mark, then compacts down to targetRatio * maxBytes.
-      maxBytes: "32212254720"
+      maxBytes: "2147483648"
       targetRatio: "0.8"
     resources:
-      requests:
-        cpu: "3"
-        memory: 8Gi
-        ephemeral-storage: 80Gi
       limits:
-        cpu: "3"
-        memory: 8Gi
-        ephemeral-storage: 80Gi
+        cpu: "1"
+        memory: 1Gi
+        ephemeral-storage: 4Gi
     livenessProbe:
       path: /-/ping
       initialDelaySeconds: 30
@@ -759,43 +635,31 @@ packageMirror:
       timeoutSeconds: 5
       failureThreshold: 3
       successThreshold: 1
-    startupProbe:
-      enabled: true
-      path: /-/ping
-      initialDelaySeconds: 0
-      periodSeconds: 10
-      timeoutSeconds: 5
-      failureThreshold: 30
-      successThreshold: 1
   
   # apt + yum + apk cache, all served by a single apt-cacher-ng instance on one port.
   aptYum:
     serviceName: apt-yum
     image:
-      # Self-built apt-cacher-ng 3.7.5 (Debian trixie). The old
-      # sameersbn/apt-cacher-ng:3.7.4 image crashes under concurrency
-      # ("buffer overflow detected", exit 139), causing sporadic apt timeouts.
-      # Built from chart/images/apt-cacher-ng/Dockerfile.
-      repository: ghcr.io/inclusionai/buildkit-service/apt-cacher-ng
-      tag: latest
+      # Build the patched image from chart/images/apt-cacher-ng.
+      repository: registry.example.com/buildkit-service/apt-cacher-ng
+      tag: "3.7.5"
       pullPolicy: Always
     portName: apt
     port: 3142
     protocol: TCP
+    gc:
+      enabled: false
+      maxBytes: 0
+      targetRatio: 0.85
     resources:
-      requests:
-        cpu: "3"
-        memory: 4Gi
-        ephemeral-storage: 160Gi
       limits:
-        cpu: "3"
-        memory: 4Gi
-        ephemeral-storage: 160Gi
+        cpu: "1"
+        memory: 1Gi
+        ephemeral-storage: 8Gi
     env:
       # Debian/Ubuntu upstream mirror used as the default remap target for apt.
-      # Must serve /debian and /ubuntu paths on one host. Use HTTP upstreams so
-      # apt-cacher-ng actually caches the packages (HTTPS is tunnelled via
-      # CONNECT and passes through uncached).
+      # Use HTTP upstreams so apt-cacher-ng actually caches the packages
+      # (HTTPS is tunnelled via CONNECT and passes through uncached).
       aptMirror: http://mirrors.edge.kernel.org
       # CentOS/EPEL/Fedora upstream mirrors used as the default remap targets for yum/dnf.
       centosMirror: http://mirrors.edge.kernel.org/centos
@@ -805,12 +669,7 @@ packageMirror:
       alpineMirror: http://dl-cdn.alpinelinux.org/alpine
       # apt-cacher-ng cache expiration in days.
       expThreshold: 30
-      # apt-cacher-ng uses select(2) internally and can abort with
-      # "bit out of range 0 - FD_SETSIZE on fd_set" if unbounded concurrency
-      # pushes file descriptors above 1023. Cap active/standby connection
-      # threads so overload queues/retries instead of corrupting cache. Keep active
-      # threads at 96 under nofile=1024; production sizing raises replica count
-      # instead of pushing one acng process past its select(2) fd ceiling.
+      # Bound connection threads to stay within the select(2) file descriptor limit.
       maxConThreads: 96
       maxStandbyConThreads: 32
       # Keep nofile at or below FD_SETSIZE because apt-cacher-ng uses select(2).
@@ -819,9 +678,8 @@ packageMirror:
     gc:
       enabled: true
       # apt-cacher-ng has age-based expiry (ExThreshold), but not a hard disk
-      # high-water guard. Keep this below its ephemeral-storage and emptyDir
-      # limits.
-      maxBytes: "64424509440"
+      # high-water guard.
+      maxBytes: "4294967296"
       targetRatio: "0.8"
     livenessProbe:
       path: /acng-report.html
@@ -837,82 +695,258 @@ packageMirror:
       timeoutSeconds: 5
       failureThreshold: 3
       successThreshold: 1
-    startupProbe:
-      enabled: true
-      path: /acng-report.html
-      initialDelaySeconds: 0
-      periodSeconds: 10
-      timeoutSeconds: 5
-      failureThreshold: 30
-      successThreshold: 1
   
   # apk (Alpine) cache. Served by the same apt-cacher-ng container as apt/yum;
   # this only adds a dedicated Service so clients can use
   # apk.<ns>.svc.cluster.local as the repository host.
   apk:
     serviceName: apk
+
+  # Read-only Maven Central pull-through cache. NGINX is used here instead of a
+  # repository manager because this service never accepts uploads: its native
+  # cache manager already provides concurrency-safe request coalescing and LRU
+  # eviction without an artifact database that multiple replicas must share.
+  maven:
+    enabled: false
+    serviceName: maven
+    replicaCount: 1
+    image:
+      repository: nginx
+      tag: "1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284"
+      pullPolicy: IfNotPresent
+    portName: maven
+    port: 8080
+    protocol: TCP
+    # Client requests are rooted at `/`; the proxy prepends `path` before
+    # forwarding them to this upstream.
+    upstream:
+      scheme: https
+      host: repo.maven.apache.org
+      path: /maven2
+    cache:
+      # NGINX's cache manager evicts least-recently-used entries above this
+      # fraction of the live filesystem capacity. The startup wrapper watches
+      # online PVC expansion and reloads NGINX with the new byte limit.
+      highWatermarkRatio: "0.85"
+      capacityCheckIntervalSeconds: 60
+      inactive: 30d
+      artifactTtl: 30d
+      metadataTtl: 10m
+      negativeTtl: 1m
+      keysZoneSize: 128m
+      lockTimeout: 120s
+      lockAge: 120s
+      # Large Maven caches contain many small POM/checksum files. Raise the
+      # cache manager/loader batches so LRU cleanup and restart recovery do not
+      # lag behind a high request rate.
+      managerFiles: 1000
+      managerSleep: 10ms
+      managerThreshold: 500ms
+      loaderFiles: 1000
+      loaderSleep: 10ms
+      loaderThreshold: 500ms
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+        ephemeral-storage: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+        ephemeral-storage: 8Gi
+    podSecurityContext:
+      fsGroup: 101
+      fsGroupChangePolicy: OnRootMismatch
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 101
+      runAsGroup: 101
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: package-mirror-maven
+    autoscaling:
+      enabled: false
+      minReplicas: 1
+      maxReplicas: 4
+      averageValue: 500m
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          selectPolicy: Max
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 60
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+        scaleDown:
+          stabilizationWindowSeconds: 1800
+          selectPolicy: Min
+          policies:
+            - type: Percent
+              value: 10
+              periodSeconds: 300
+            - type: Pods
+              value: 1
+              periodSeconds: 300
+    persistence:
+      enabled: true
+      accessModes:
+        - ReadWriteOnce
+      size: 8Gi
+      storageClassName: ""
+      annotations: {}
+      retentionPolicy:
+        whenDeleted: Delete
+        whenScaled: Retain
+    # ACK storage-operator policy. Keep disabled in the portable chart and
+    # enable it only in cluster overlays that install this CRD.
+    autoExpand:
+      enabled: false
+      thresholdPercent: 80
+      scale: "50%"
+      limit: 32Gi
+    cacheMetrics:
+      enabled: true
+      portName: cache-metrics
+      port: 9300
+      dirStatsTtlSeconds: 60
+      resources:
+        limits:
+          cpu: "100m"
+          memory: 128Mi
+          ephemeral-storage: 200Mi
+    startupProbe:
+      path: /healthz
+      initialDelaySeconds: 2
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 30
+    livenessProbe:
+      path: /healthz
+      initialDelaySeconds: 10
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 3
+      successThreshold: 1
+    readinessProbe:
+      path: /healthz
+      initialDelaySeconds: 2
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+      successThreshold: 1
   
   # git cache, served by a pull-through bare-mirror smart HTTP backend.
   git:
     serviceName: git
-    # Run git-cache as its own Deployment instead of a container in the shared
-    # package-mirror pod. The git mirror cache can grow quickly between GC
-    # cycles, and its emptyDir sizeLimit eviction (or git OOM) otherwise takes
-    # down the whole pod. Standalone, only git pods are affected. The Service selector
-    # follows this flag. Set false to revert git back into the shared pod.
+    # Git requests must use all standalone replicas. ClientIP affinity can pin
+    # a small set of SNAT/source IPs to only a few Pods, leaving the rest idle
+    # while the selected Pods return busy responses.
+    sessionAffinity: None
+    # Use a separate Deployment to isolate Git cache resource usage.
     standalone: true
-    # Replicas for the standalone git Deployment.
-    replicaCount: 8
-    # Add affinity in a production override when git cache I/O needs isolation.
-    affinity: {}
+    replicaCount: 1
+    autoscaling:
+      enabled: false
+      minReplicas: 1
+      maxReplicas: 4
+      averageValue: 400m
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          selectPolicy: Max
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 60
+            - type: Pods
+              value: 4
+              periodSeconds: 60
+        scaleDown:
+          stabilizationWindowSeconds: 1800
+          selectPolicy: Min
+          policies:
+            - type: Percent
+              value: 10
+              periodSeconds: 300
+            - type: Pods
+              value: 1
+              periodSeconds: 300
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: git
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: package-mirror
     image:
-      # Built from chart/images/git-cache/Dockerfile and pushed to a registry
-      # reachable by the cluster. A plain nginx/squid Docker Hub image is not
-      # enough because Git smart HTTP packs are generated by git-upload-pack;
-      # this service wraps git-http-backend with local bare mirror management.
-      repository: ghcr.io/inclusionai/buildkit-service/git-cache
-      tag: latest
+      # Build the Git cache and router from chart/images/git-cache.
+      repository: registry.example.com/buildkit-service/git-cache
+      tag: dev
       pullPolicy: Always
     portName: git
     port: 8080
+    healthPortName: health
+    healthPort: 8081
     protocol: TCP
     env:
+      # Deprecated compatibility value. Current git-cache refreshes only for an
+      # explicit /fresh/... info/refs request; plain and /cache paths never
+      # refresh an existing mirror.
       cacheTtlSeconds: 300
-      # Each concurrent git-upload-pack runs its own pack-objects. Scale this
-      # together with git.resources; overload queues via busyTimeoutSeconds.
+      # Zero disables request admission limits.
       maxActiveRequests: 8
-      busyTimeoutSeconds: 30
-      maxRequestBodyBytes: 10485760
-      requestReadTimeoutSeconds: 30
-      # Keep false for an internet-facing source cache. Enable only when this
-      # Service is intentionally used to mirror trusted private Git servers.
-      allowPrivateUpstreams: false
+      busyTimeoutSeconds: 0
+      # Bound cheap HTTP waiter threads; excess clients remain in the TCP
+      # backlog instead of creating thousands of processes/threads.
+      maxHandlerThreads: 32
       upstreamScheme: https
-      # Upper bound for a single upstream git command (clone --mirror /
-      # remote update). Large repositories can need substantially more than
-      # 30 minutes for their first mirror clone.
+      # Maximum duration of a single upstream Git operation.
       gitTimeoutSeconds: 7200
-      # First-time clones run outside the maxActiveRequests gate and their
-      # index-pack memory is not bounded by the pack.* caps; a burst of large
-      # concurrent clones OOM-killed git pods (137) and blew tens of GB of tmp
-      # data past the GC high-water between cycles. Requires the rebuilt image.
+      # Coalesce retries after an inaccessible repository fails its leader
+      # clone. Followers reuse the same error briefly instead of cloning again.
+      errorCooldownSeconds: 60
+      # Zero disables the clone limit.
       maxConcurrentClones: 2
-      # Per-fetch pack-objects memory caps, injected as git config into
-      # git-http-backend (works with the current image too). Without these a
-      # single large-repo fetch can use several GB and OOM-kill the container.
+      # Limit per-fetch pack memory in git-http-backend.
       packThreads: 1
       packWindowMemory: 256m
       packDeltaCacheSize: 128m
-      # Size-based mirror GC. Keep maxDiskBytes below the emptyDir limit so
-      # in-flight clones have temporary headroom. 0 disables.
-      maxDiskBytes: "128849018880"
+      # Leave disk headroom for concurrent clones and temporary files. Zero disables GC.
+      maxDiskBytes: "4294967296"
       gcIntervalSeconds: 120
       gcTargetRatio: "0.8"
+      # Update per-repository LRU access metadata at most once per minute. This
+      # keeps hot repositories protected without adding a write for every
+      # info/refs + upload-pack pair.
+      accessTouchIntervalSeconds: 60
     resources:
       limits:
         cpu: "2"
-        memory: 16Gi
-        ephemeral-storage: 200Gi
+        memory: 4Gi
+        # Keep this aligned with persistence.emptyDir.gitSizeLimit.
+        ephemeral-storage: 8Gi
     # Optional per-backend persistence. Prefer this over global persistence when
     # only git-cache should share a RWX cache across replicas.
     persistence:
@@ -920,7 +954,7 @@ packageMirror:
       existingClaim: ""
       accessModes:
         - ReadWriteMany
-      size: 1Ti
+      size: 8Gi
       storageClassName: ""
       annotations: {}
     livenessProbe:
@@ -937,217 +971,150 @@ packageMirror:
       timeoutSeconds: 3
       failureThreshold: 3
       successThreshold: 1
-  
-  # Maven artifact cache (read-only proxy for Maven Central). Runs as its own
-  # Deployment, like git-cache, because Reposilite is a JVM process that keeps
-  # its repository data under a persistent directory: an OOM or a full disk must
-  # not evict pip/npm/apt-yum.
-  #
-  # Maven Central enforces consumption limits and answers 429 Too Many Requests
-  # when an egress path generates enough aggregate traffic. Routing builds
-  # through this cache replaces per-build upstream fetches with cached reads,
-  # which is the supported fix (retrying harder makes 429 escalations worse).
-  #
-  # Configuration is declared entirely in a ConfigMap and mounted read-only:
-  # Reposilite's file-backed shared configuration is immutable, so no database
-  # bootstrap or REST setup runs at startup. Proxied artifact storage MUST be
-  # enabled explicitly (`store: true`); Reposilite does not cache proxied
-  # artifacts by default.
-  maven:
-    enabled: true
-    serviceName: maven
-    # Replicas do not share a warm cache: each owns its data directory. Keep one
-    # replica (highest hit ratio) unless the cache volume is RWX-shared.
-    replicaCount: 1
-    image:
-      # Official Reposilite image. 3.6+ is required for resolutionCacheMaxEntries,
-      # which Maven Central's 429 guidance recommends for broad proxies.
-      repository: dzikoysk/reposilite
-      tag: "3.6.3"
-      pullPolicy: IfNotPresent
-    portName: maven
-    port: 8081
-    protocol: TCP
-    # Repository served by this instance. Requests look like
-    # http://<serviceName>.<ns>.svc.cluster.local/<repositoryId>/<group>/<artifact>/...
-    repositoryId: releases
-    visibility: PUBLIC
-    # PRIORITIZE_UPSTREAM_METADATA keeps new releases visible; STRICT would serve
-    # only cached content (offline mode).
-    storagePolicy: PRIORITIZE_UPSTREAM_METADATA
-    # Upstream to proxy. Default is Maven Central; set an internal Maven
-    # repository here to layer this cache in front of an existing mirror.
-    upstreamUrl: https://repo.maven.apache.org/maven2/
-    # Cache proxied artifacts locally. This is REQUIRED for any acceleration:
-    # false turns this into a pass-through proxy that still fetches every
-    # artifact from upstream.
-    store: true
-    # How long maven-metadata.xml may be served from cache before it is refetched.
-    # 0 means always refetch (Reposilite default) and reproduces the upstream
-    # traffic we are trying to remove. Maven Central guidance: 300-3600 seconds.
-    metadataMaxAge: 600
-    # Caches metadata routing decisions. 0 disables it; 2048+ is recommended when
-    # proxying a broad ecosystem such as Maven Central.
-    resolutionCacheMaxEntries: 2048
-    # Probe mirrors concurrently for metadata. Only meaningful with more than one
-    # proxied mirror; leave false for a single upstream.
-    parallelMetadataLookup: false
-    env:
-      # JVM heap. The resolution cache needs roughly 1 MB of heap per ~3000
-      # entries, so 1g is ample for a 2048-entry cache plus request handling.
-      javaOpts: -Xms512m -Xmx1g
-      connectTimeoutSeconds: 3
-      readTimeoutSeconds: 15
-      # Storage quota for the repository ("90%", "500MB", "10GB", ...). Left
-      # unset so the whole volume is usable; the PVC is the real bound. An
-      # unverified behaviour of a reached quota is that writes may be rejected
-      # rather than evicted, which would break dependency resolution, so size the
-      # volume and monitor usage instead of relying on the quota.
-      quota: ""
-    resources:
-      requests:
-        cpu: 500m
-        memory: 1Gi
-        ephemeral-storage: 20Gi
-      limits:
-        cpu: "2"
-        memory: 2Gi
-        # Must stay >= persistence.emptyDir.mavenSizeLimit: the emptyDir fallback
-        # otherwise trips container-level eviction before the volume fills, which
-        # is what the "quota rule" in docs/package-mirror.md warns about. This is
-        # also the headroom for the cache when a PVC is used instead.
-        ephemeral-storage: 100Gi
-    # Deployment update strategy. Empty selects a topology-aware default:
-    # Recreate when persistence is enabled, because a ReadWriteOnce volume cannot
-    # be attached to a replacement Pod while the outgoing Pod still holds it, so
-    # a surging RollingUpdate can leave the new Pod stuck ContainerCreating.
-    # Without persistence the shared packageMirror.deployment.strategy applies.
-    # Set this explicitly to override (for example with a ReadWriteMany claim,
-    # RollingUpdate is safe).
-    strategy: {}
-    # Enabled=false matches every other backend, so a default install needs no
-    # StorageClass. That means the cache is an emptyDir and is lost on restart,
-    # which costs a cold refill from upstream. Enable this for any environment
-    # that relies on the cache to keep Maven Central traffic (and 429s) down.
-    #
-    # The data directory holds the cached artifacts (and Reposilite's sqlite
-    # database for shared settings). When enabling it on a cluster that runs the
-    # official image as a non-root user, set packageMirror.podSecurityContext.fsGroup
-    # so the volume is writable.
-    persistence:
+    # Optionally route each repository to a stable shard behind the Git Service.
+    hashSharding:
       enabled: false
-      existingClaim: ""
-      accessModes:
-        - ReadWriteOnce
-      size: 100Gi
-      storageClassName: ""
-      annotations: {}
-    # Generic directory-size sidecar for this pod's /app/data, exposed on its own
-    # headless service and folded into the aggregator as
-    # package_mirror_cache_used_bytes{target="maven"}. The main package-mirror
-    # metrics service covers only the shared-pod backends, so Maven is scraped
-    # separately.
-    cacheMetrics:
-      enabled: true
-      portName: cache-metrics
-      port: 9300
-      dirStatsTtlSeconds: 60
+      # Keep legacy replicas only during migration.
+      legacyReplicaCount: 0
+      shardCount: 2
+      # Optional complete image reference (including @sha256:...). Empty reuses
+      # git.image.repository:git.image.tag.
+      image: ""
+      cacheSizeLimit: 8Gi
+      persistence:
+        enabled: false
+        accessModes:
+          - ReadWriteOnce
+        size: 8Gi
+        storageClassName: ""
+        annotations: {}
+      env:
+        # Size each shard for uneven demand across repositories.
+        maxActiveRequests: 8
+        maxConcurrentClones: 2
+        maxDiskBytes: "4294967296"
       resources:
         requests:
-          cpu: 50m
-          memory: 64Mi
-          ephemeral-storage: 100Mi
+          cpu: 250m
+          memory: 512Mi
+          ephemeral-storage: 1Gi
         limits:
-          cpu: 100m
-          memory: 128Mi
-          ephemeral-storage: 200Mi
-    # Reposilite initialization plus first upstream fetches can take a while on a
-    # cold volume; the startup probe absorbs that before liveness can restart the
-    # container in a loop.
-    startupProbe:
-      failureThreshold: 30
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      timeoutSeconds: 3
-    livenessProbe:
-      initialDelaySeconds: 15
-      periodSeconds: 30
-      timeoutSeconds: 5
-      failureThreshold: 5
-      successThreshold: 1
-    readinessProbe:
-      initialDelaySeconds: 5
-      periodSeconds: 15
-      timeoutSeconds: 3
-      failureThreshold: 3
-      successThreshold: 1
-
+          cpu: "2"
+          memory: 4Gi
+          ephemeral-storage: 8Gi
+      nodeSelector: {}
+      tolerations: []
+      router:
+        replicaCount: 1
+        timeoutSeconds: 7200
+        maxHandlerThreads: 64
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        nodeSelector: {}
+        tolerations: []
+  
   # Docker registry pull-through caches for image pulls (for example BuildKit
   # Dockerfile FROM). Each mirror is one Docker Distribution proxy instance with
-  # exactly one upstream remoteUrl, so DockerHub and each private registry
-  # host need separate mirror containers and Services.
+  # exactly one upstream remoteUrl, so DockerHub and each ACR host need separate
+  # mirror containers and Services.
   registry:
-    # Increment this non-sensitive revision to roll Registry Pods after changing
-    # credentials in an existing Secret or other secret-backed configuration.
-    configRevision: ""
     image:
-      repository: registry
-      # MUST be Distribution v3+: proxy.ttl is only honored since v3. Registry
-      # 2.8.x silently ignores it and hardcodes a 168h scheduler TTL, allowing
-      # a pull-through cache to exhaust its volume.
-      # NOTE: v3 reads its config from /etc/distribution/config.yml.
-      tag: "3.0.0"
+      # Build from chart/images/registry-lru for LRU and shared blob support.
+      repository: registry.example.com/buildkit-service/registry-lru
+      tag: "3.1.1"
       pullPolicy: IfNotPresent
     protocol: TCP
     portName: registry
     port: 5000
     debugPortName: debug
     debugPort: 5001
+    gc:
+      enabled: false
+      maxBytes: 0
+      targetRatio: 0.85
+    # Registry-aware LRU is safe while requests are in flight: cache reads take
+    # a shared repository lock and eviction takes the exclusive lock. At the
+    # hard watermark, misses bypass cache writes instead of filling the disk.
+    lru:
+      enabled: true
+      lowWatermark: 0.80
+      highWatermark: 0.90
+      hardWatermark: 0.95
+      interval: 30s
+      minAge: 5m
     deployment:      # Defaults to deployment.replicaCount when empty.
-      replicaCount: ""
+      # Each replica has an independent cache.
+      replicaCount: 1
+      strategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 1
+          maxSurge: 1
+    # Each ordinal keeps its PVC when scaled in, so a later scale-out reuses the
+    # same warm LRU cache. Override per mirror in registries[].mirror.
+    autoscaling:
+      enabled: false
+      minReplicas: 1
+      maxReplicas: 4
+      averageValue: 250m
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          selectPolicy: Max
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 60
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+        scaleDown:
+          stabilizationWindowSeconds: 1800
+          selectPolicy: Min
+          policies:
+            - type: Percent
+              value: 10
+              periodSeconds: 300
+            - type: Pods
+              value: 1
+              periodSeconds: 300
     env:
-      # Expiry of pull-through cache content (Distribution v3 proxy scheduler,
-      # requires storage.delete.enabled). Entries are re-scheduled on every
-      # pull, so frequently used base layers stay cached, while one-shot eval
-      # images expire quickly. Keep ingest-rate * ttl well
-      # below persistence.size.
+      # Each pull renews the TTL. Enable storage deletion for expiry.
       ttl: 1h
       deleteEnabled: true
-      # High-concurrency filesystem tuning. The registry default is 100.
-      filesystemMaxThreads: 512
-      blobDescriptorSize: 100000
+      filesystemMaxThreads: 100
+      blobDescriptorSize: 10000
       logLevel: info
       proxyUsername: ""
       proxyPassword: ""
     resources:
       limits:
-        cpu: 500m
+        cpu: "1"
         memory: 1Gi
         # Only covers the container writable layer + logs when persistence is
         # enabled (the cache lives on the PVC). In the emptyDir fallback mode
-        # this must be at or above persistence.emptyDir.registrySizeLimit
-        # (emptyDir usage counts against the pod-level sum of container
-        # limits; the cache-metrics sidecar limit adds headroom).
-        ephemeral-storage: 10Gi
-    # Per-replica persistent cache (StatefulSet volumeClaimTemplates). RWO
-    # storage works without a shared-filesystem dependency because each replica
-    # owns its own claim. The cache survives
-    # pod restarts and rolling updates (no cold starts), and its capacity is
-    # no longer bounded by node root disks.
+        # this MUST stay above persistence.emptyDir.registrySizeLimit, because
+        # emptyDir usage counts against the pod-level sum of container limits.
+        ephemeral-storage: 8Gi
+    # Each StatefulSet replica keeps its own cache across restarts.
     persistence:
-      enabled: false
+      enabled: true
       accessModes:
         - ReadWriteOnce
-      # With proxy ttl=1h, steady state is roughly ingest-rate * ttl
-      # (~100GiB/h per replica at 4 replicas under burst). 1Ti leaves ample
-      # headroom; on most clouds disk IOPS/throughput also scale with size.
-      size: 1Ti
-      # Set to a storage class available in your cluster (for example gp3 on
-      # EKS, premium-rwo on GKE, alicloud-disk-topology-alltype on ACK). Empty
-      # uses the cluster default. WaitForFirstConsumer binding avoids
-      # zone-mismatch scheduling issues.
+      size: 8Gi
+      # WaitForFirstConsumer binding avoids zone-mismatch scheduling issues.
       storageClassName: ""
       annotations: {}
+    autoExpand:
+      enabled: false
+      thresholdPercent: 80
+      scale: "50%"
+      limit: 32Gi
     livenessProbe:
       initialDelaySeconds: 20
       periodSeconds: 30
@@ -1193,10 +1160,6 @@ packageMirror:
     minAgeSeconds: 300
     excludeRegex: '(^|/)(htpasswd|apt-cacher\.log)$|(^|/)uploads($|/)'
     resources:
-      requests:
-        cpu: "100m"
-        memory: 128Mi
-        ephemeral-storage: 1Gi
       limits:
         cpu: "100m"
         memory: 128Mi
@@ -1219,43 +1182,34 @@ packageMirror:
     dirStatsTtlSeconds: 60
     # The exporter is lightweight (stdlib-only); keep it small.
     resources:
-      requests:
-        cpu: "250m"
-        memory: 256Mi
-        ephemeral-storage: 1Gi
       limits:
         cpu: "250m"
         memory: 256Mi
         ephemeral-storage: 1Gi
   
-  # Cache volumes for pip/npm/apt-yum and optionally git. These use separate
-  # emptyDirs by default so kubelet can enforce per-backend sizeLimit. Registry
-  # persistence is configured independently above and can use per-replica
-  # StatefulSet claims.
+  # Cache volumes. By default each backend gets a separate emptyDir so kubelet can
+  # enforce per-backend ephemeral-storage sizeLimit. PVC mode still uses a single
+  # claim with subPath because most RWO/RWX claims are quotaed at the PVC level.
   persistence:
     enabled: false
     existingClaim: ""
     accessModes:
       - ReadWriteOnce
-    size: 300Gi
+    size: 32Gi
     storageClassName: ""
     annotations: {}
     emptyDir:
       sizeLimit: ""
-      pipSizeLimit: 30Gi
-      npmSizeLimit: 80Gi
-      aptYumSizeLimit: 160Gi
-      # Keep aligned with git.resources.limits.ephemeral-storage and leave burst
-      # headroom for temporary clone data between GC cycles.
-      gitSizeLimit: 200Gi
+      # Keep each quota within its backend storage limit.
+      pipSizeLimit: 4Gi
+      npmSizeLimit: 4Gi
+      aptYumSizeLimit: 8Gi
+      # Used only when maven.persistence.enabled=false.
+      mavenSizeLimit: 8Gi
+      gitSizeLimit: 8Gi
       # Fallback only: used when registry.persistence is disabled and the
       # mirror cache sits on a node-local emptyDir.
-      registrySizeLimit: 10Gi
-      # Fallback only: used when maven.persistence is disabled and the Reposilite
-      # data directory sits on a node-local emptyDir. Maven artifacts are much
-      # larger than pip/npm packages, so keep this aligned with
-      # maven.resources.limits.ephemeral-storage.
-      mavenSizeLimit: 100Gi
+      registrySizeLimit: 8Gi
   
   ingress:
     enabled: false
@@ -1270,7 +1224,6 @@ packageMirror:
             service: pip
     tls: []
   
-  # Add a nodeSelector in a production override when using a dedicated pool.
   nodeSelector: {}
   
   podAnnotations: {}
@@ -1278,43 +1231,146 @@ packageMirror:
   podSecurityContext: {}
   securityContext: {}
 
-# Observability backends are deployed separately. All integrations are opt-in.
-observability:
-  workerState:
+# In-cluster PostgreSQL HA through CloudNativePG. Install the CNPG operator
+# and its CRDs before enabling this section; the operator itself is not part of
+# this chart. The Cluster below uses the durable control-plane node pool.
+postgresql:
+  enabled: false
+  clusterName: durable-pg
+  instances: 3
+  imageName: ""            # CNPG PostgreSQL image, required when enabled
+  database: durable
+  owner: durable
+  # Strict quorum: use equal min/max values, below instances (CNPG synchronous API).
+  minSyncReplicas: 1
+  maxSyncReplicas: 1
+  maxConnections: "100"
+  sharedBuffers: "256MB"
+  effectiveCacheSize: "768MB"
+  storage:
+    size: 8Gi
+    storageClassName: ""
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "1", memory: 1Gi}
+  affinity:
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: required   # required for production; preferred for single-node smoke tests.
+    nodeSelector: {}
+    tolerations: []
+  monitoring:
+    enablePodMonitor: false
+  backup:
     enabled: false
-    image: ""
-    port: 9301
-    interval: 30s
-    timeout: 5s
-    tlsSecretName: ""
-    tlsServerName: ""
+    destinationPath: ""
+    endpointURL: ""
+    secretName: ""
+
+# Independent durable execution control plane. Existing workloads keep their own switches.
+durableExecution:
+  disablePDB: false
+  requirePinnedImages: false
+  enabled: false
+  daemonImage: ""       # Contains buildctl-daemon, sh and curl.
+  filestoreImage: ""    # Contains buildctl-filestore.
+  secretName: ""        # Keys: database-url, api-token, shard-token
+  scope: durable
+  defaultMode: default_mode
+  # Per-mode settings shared by the entry and executor. Concurrency values are
+  # validated for parse parity with the v1 daemon; the durable executor's own
+  # --executor-concurrency governs attempts. routingEnabled marks modes whose
+  # push registry the executor selects by rendezvous hashing of the complete
+  # source-context SHA-256 (same digest and targets as the v1 daemon).
+  modes: {}
+  # Registry prefixes used by modes with routingEnabled=true (2-32 unique
+  # entries), for example registry.example.com/team. The executor pins the routed
+  # target on the build before Solve; publication and recovery reuse it. Push
+  # credentials for the routed registries come from dockerConfigSecret.
+  acrRoutingTargets: []
+  # Additional authentication endpoints for routed registries.
+  registryTokenHosts: []
+  # Optional complete replacement of the derived registry rules.
+  registryCheckHostRules: {}
+  pool: durable
+  nodeSelector: {}
+  tolerations: []
+  # Enable only after upgrading all binaries. Change limits here, never the
+  # startup flags, for subsequent no-rollout updates.
+  liveLimits:
+    enabled: false
+    limits:
+      poolConcurrency: 4
+      uploadConcurrency: 2
+      executorConcurrency: 2
+      exportConcurrency: 2
+      publicationConcurrency: 1
+      workerConcurrency: 2
+      nodeConcurrency: 4
+      shardConcurrency: 2
+  poolConcurrency: 4
+  entry:
+    image: "" # Defaults to daemonImage
+    strategy: {}
+    internalLoadBalancer: false
+    # Supply provider-specific annotations when enabling an internal LoadBalancer.
+    loadBalancerAnnotations: {}
+    mountRegistry: true
+    replicas: 1
+    uploadConcurrency: 2
+    maxBuildTime: "48h" # Includes queue, retries and Solve. Also used when timeout_seconds is omitted.
+    dbMaxConns: 10       # PostgreSQL pool connections per entry Pod; 0 keeps the library default.
+    maxQueuedBuilds: 0
+    maxQueuedBytes: 0
     resources:
-      requests:
-        cpu: 50m
-        memory: 32Mi
-      limits:
-        cpu: 200m
-        memory: 128Mi
-  workerMetrics:
-    enabled: false
-    port: 6060
-  tracing:
-    enabled: false
-    endpoint: ""
-    protocol: grpc
-    sampler: parentbased_traceidratio
-    samplerArg: "0.1"
-    headersSecretName: ""
-    caSecretName: ""
-  podMonitor:
-    enabled: false
-    labels: {}
-    interval: 30s
-    scrapeTimeout: 10s
-  prometheusRule:
-    enabled: false
-    labels: {}
-  dashboard:
-    enabled: false
-    labels:
-      grafana_dashboard: "1"
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 512Mi}
+      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 2Gi}
+    hpa:
+      enabled: false
+      minReplicas: 1
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 60
+  executor:
+    image: "" # Defaults to daemonImage
+    strategy: {}
+    directReuse: false # Requires directPush and executor support.
+    directPush: false # Opt in with a compatible executor image.
+    replicas: 1
+    concurrency: 2
+    # Final manifest promotions when directPush is disabled.
+    publicationConcurrency: 1
+    inputBudgetBytes: "1073741824"
+    dbMaxConns: 16       # PostgreSQL pool connections per executor Pod; 0 keeps the library default.
+    workerDiscovery:
+      enabled: false
+      labelSelector: ""
+      port: 9094
+      refreshInterval: 15s
+      workerConcurrency: 2
+      nodeConcurrency: 4
+    workersConfigMap: ""  # workers.json contains the trusted inventory for this pool.
+    # Comma-separated exact repositories. Include every routed destination for each image.
+    publishRepositories: ""
+    publishTagPrefix: ""
+    dockerConfigSecret: "" # kubernetes.io/dockerconfigjson; mounted on executor (publication) and entry (image checks)
+    resources:
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 1Gi}
+      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 3Gi}
+  filestore:
+    # Reserve free space per shard, in bytes, in addition to active uploads.
+    minFreeBytes: "67108864"
+    liveDirectory: false
+    size: 4Gi
+    storageClassName: null # null selects the cluster default; "" disables dynamic provisioning.
+    maxConcurrent: 2
+    maxObjectBytes: "134217728"
+    inflightBytes: "268435456"
+    resources:
+      requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi}
+      limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 512Mi}
+    # Each stable ID creates one Pod, one Service and one RWO PVC.
+    # Per-shard overrides: size, storageClassName, writable.
+    shards:
+      - id: a
+
+# Additional Deployments use disjoint selectors and share the worker image.
+additionalWorkerPools: []

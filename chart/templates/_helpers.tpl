@@ -15,7 +15,8 @@
 {{- end -}}
 
 {{- define "buildkit-service.buildctlDaemonSecretName" -}}
-{{- printf "%s-token" (include "buildkit-service.buildctlDaemonName" .) | trunc 63 | trimSuffix "-" -}}
+{{- $name := printf "%s-token" (include "buildkit-service.buildctlDaemonName" .) | trunc 63 | trimSuffix "-" -}}
+{{- default $name .Values.buildctlDaemon.auth.existingSecret -}}
 {{- end -}}
 
 {{- define "buildkit-service.buildctlDaemonCanaryName" -}}
@@ -31,8 +32,12 @@
 {{- end -}}
 
 {{- define "buildkit-service.selectorLabels" -}}
+{{- with .Values.deployment.selectorLabels }}
+{{- toYaml . }}
+{{- else }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/name: {{ include "buildkit-service.name" . }}
+{{- end }}
 {{- end -}}
 
 {{- define "buildkit-service.labels" -}}
@@ -69,6 +74,19 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $root := .root -}}
 {{- $daemon := .daemon | default dict -}}
 {{- $rules := list -}}
+{{- if $daemon.registryCheckHostRules -}}
+{{- range $host, $targets := $daemon.registryCheckHostRules -}}
+{{- if or (not (regexMatch "^[a-zA-Z0-9.:-]+$" $host)) (not (kindIs "slice" $targets)) (not $targets) -}}
+{{- fail "registryCheckHostRules requires a list of trusted hosts per registry" -}}
+{{- end -}}
+{{- range $target := $targets -}}
+{{- if or (not (kindIs "string" $target)) (not (regexMatch "^[a-zA-Z0-9.*:-]+$" $target)) -}}
+{{- fail "registryCheckHostRules contains an invalid host pattern" -}}
+{{- end -}}
+{{- end -}}
+{{- $rules = append $rules (printf "%s=%s" $host (join "|" $targets)) -}}
+{{- end -}}
+{{- else -}}
 {{- $entries := dict -}}
 {{- $order := list -}}
 {{- range $root.Values.registries | default list -}}
@@ -101,7 +119,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $_ := set $entry "targets" $targets -}}
 {{- end -}}
 {{- end -}}
-{{- range $daemon.routingTargets | default list -}}
+{{- range $daemon.acrRoutingTargets | default list -}}
 {{- $prefixWithoutScheme := trimPrefix "http://" (trimPrefix "https://" (trim .)) -}}
 {{- $host := trimSuffix "." (lower (trim (first (splitList "/" $prefixWithoutScheme)))) -}}
 {{- if $host -}}
@@ -128,7 +146,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- range $order -}}
 {{- $entry := get $entries . -}}
-{{- $rules = append $rules (printf "%s=%s" . (join "|" (get $entry "targets"))) -}}
+{{- $targets := get $entry "targets" -}}
+{{- range $extra := $root.Values.registryCheckExtraHosts }}
+{{- if or (not (kindIs "string" $extra)) (not (regexMatch "^[a-zA-Z0-9.*:-]+$" $extra)) }}
+{{- fail "registryCheckExtraHosts must contain only host patterns" }}
+{{- end }}
+{{- $targets = append $targets $extra -}}
+{{- end }}
+{{- $rules = append $rules (printf "%s=%s" . (join "|" (uniq $targets))) -}}
+{{- end -}}
 {{- end -}}
 {{- join ";" $rules -}}
 {{- end -}}
@@ -158,24 +184,6 @@ docker.io
 {{- default "IfNotPresent" .Values.imagePullPolicy -}}
 {{- else -}}
 {{- default "IfNotPresent" .Values.image.pullPolicy -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "buildkit-service.buildctlDaemonImage" -}}
-{{- if kindIs "string" .Values.buildctlDaemon.image -}}
-{{- required "Values.buildctlDaemon.image is required" .Values.buildctlDaemon.image -}}
-{{- else -}}
-{{- $imageRepository := required "Values.buildctlDaemon.image.repository is required" .Values.buildctlDaemon.image.repository -}}
-{{- $imageTag := required "Values.buildctlDaemon.image.tag is required" .Values.buildctlDaemon.image.tag -}}
-{{- printf "%s:%s" $imageRepository $imageTag -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "buildkit-service.buildctlDaemonImagePullPolicy" -}}
-{{- if kindIs "string" .Values.buildctlDaemon.image -}}
-{{- default "IfNotPresent" .Values.buildctlDaemon.imagePullPolicy -}}
-{{- else -}}
-{{- default "IfNotPresent" .Values.buildctlDaemon.image.pullPolicy -}}
 {{- end -}}
 {{- end -}}
 
@@ -243,6 +251,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/name: {{ include "buildkit-service.packageMirror.name" . }}-git
 {{- end -}}
 
+{{- define "buildkit-service.packageMirror.gitShardSelectorLabels" -}}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "buildkit-service.packageMirror.name" . }}-git-shard
+{{- end -}}
+
+{{- define "buildkit-service.packageMirror.gitRouterSelectorLabels" -}}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "buildkit-service.packageMirror.name" . }}-git-router
+{{- end -}}
+
 {{- define "buildkit-service.packageMirror.mavenFullname" -}}
 {{- printf "%s-maven" (include "buildkit-service.packageMirror.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -296,7 +314,7 @@ cache-git
 cache-registry
 {{- end -}}
 
-{{- define "buildkit-service.packageMirror.mavenDataVolumeName" -}}
+{{- define "buildkit-service.packageMirror.mavenCacheVolumeName" -}}
 cache-maven
 {{- end -}}
 
@@ -306,52 +324,6 @@ maven-config
 
 {{- define "buildkit-service.packageMirror.configVolumeName" -}}
 config
-{{- end -}}
-
-{{/*
-Shared configuration file for Reposilite, mounted read-only and passed with
---shared-configuration. Reposilite never writes this file (its local shared
-configuration provider reports isMutable()=false), so a read-only ConfigMap is
-a supported configuration source: an external supervisor (Helm) owns it, and
-no database-backed bootstrap or REST setup is required.
-
-Top-level keys are Reposilite "domains". The Maven domain name is derived from
-the @Doc(title = "Maven") annotation, sanitized by lowercase()/replace(' ','_'),
-so the key is exactly "maven". Field names below come from MavenSettings.kt,
-RepositorySettings, MirroredRepositorySettings and
-FileSystemStorageProviderSettings.
-
-The central mirror keeps store=true (required: Reposilite does NOT cache
-proxied artifacts by default) and mirrors Maven Central's own guidance for
-429-prone consumers: a metadata TTL between 300 and 3600 seconds plus a
-resolution cache of 2048+ entries. metadataMaxAge is the field that decides how
-often maven-metadata.xml is refetched from upstream; keeping it well below the
-default (0 = always refetch) is what collapses upstream request volume.
-*/}}
-{{- define "buildkit-service.packageMirror.mavenSharedConfiguration" -}}
-{{- $maven := .Values.packageMirror.maven -}}
-{{- $repositoryId := $maven.repositoryId -}}
-{{- $storageProvider := dict "type" "fs" -}}
-{{- if $maven.env.quota -}}
-{{- $storageProvider = merge $storageProvider (dict "quota" $maven.env.quota) -}}
-{{- end -}}
-{{- $repositories := list -}}
-{{- $repositories = append $repositories (dict
-      "id" $repositoryId
-      "visibility" ($maven.visibility | default "PUBLIC")
-      "storageProvider" $storageProvider
-      "storagePolicy" ($maven.storagePolicy | default "PRIORITIZE_UPSTREAM_METADATA")
-      "metadataMaxAge" (int64 $maven.metadataMaxAge)
-      "resolutionCacheMaxEntries" (int $maven.resolutionCacheMaxEntries)
-      "parallelMetadataLookup" ($maven.parallelMetadataLookup | default false)
-      "proxied" (list (dict
-        "reference" $maven.upstreamUrl
-        "store" (not (not $maven.store))
-        "connectTimeout" (int $maven.env.connectTimeoutSeconds)
-        "readTimeout" (int $maven.env.readTimeoutSeconds)
-      ))
-    ) -}}
-{{- dict "maven" (dict "repositories" $repositories) | toPrettyJson -}}
 {{- end -}}
 
 {{- define "buildkit-service.packageMirror.selectedRegistryMirrors" -}}
@@ -391,47 +363,113 @@ default (0 = always refetch) is what collapses upstream request volume.
 {{- $proxyPassword = join ":" (rest $parts) -}}
 {{- end -}}
 {{- end -}}
-{{- $selected = append $selected (dict "name" $entry.name "host" $entry.host "remoteUrl" $entry.remoteUrl "serviceName" $serviceName "portName" $portName "port" $port "debugPortName" $debugPortName "debugPort" $debugPort "enabled" true "proxyUsername" $proxyUsername "proxyPassword" $proxyPassword) -}}
+{{- $resources := $mirror.resources | default dict -}}
+{{- $image := $mirror.image | default dict -}}
+{{- $imagePullSecrets := $mirror.imagePullSecrets | default list -}}
+{{- $configSecretName := $mirror.configSecretName | default "" -}}
+{{- $shareWith := $mirror.shareWith | default "" -}}
+{{- $cacheNamespace := $mirror.cacheNamespace | default (printf "proxycache/%s" $entry.name) -}}
+{{- $lru := mergeOverwrite (deepCopy ($.Values.packageMirror.registry.lru | default dict)) ($mirror.lru | default dict) -}}
+{{- $autoExpand := $mirror.autoExpand | default dict -}}
+{{- $autoscaling := $mirror.autoscaling | default dict -}}
+{{- $replicaCount := $mirror.replicaCount | default 0 -}}
+{{- $affinity := $mirror.affinity | default dict -}}
+{{- $tolerations := $mirror.tolerations | default list -}}
+{{- $selected = append $selected (dict "name" $entry.name "host" $entry.host "remoteUrl" $entry.remoteUrl "serviceName" $serviceName "portName" $portName "port" $port "debugPortName" $debugPortName "debugPort" $debugPort "enabled" true "proxyUsername" $proxyUsername "proxyPassword" $proxyPassword "resources" $resources "image" $image "imagePullSecrets" $imagePullSecrets "configSecretName" $configSecretName "shareWith" $shareWith "cacheNamespace" $cacheNamespace "lru" $lru "autoExpand" $autoExpand "autoscaling" $autoscaling "replicaCount" $replicaCount "affinity" $affinity "tolerations" $tolerations) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $selected -}}
 {{- end -}}
 
-{{- define "buildkit-service.packageMirror.registryConfig" -}}
-{{- $root := .root -}}
-{{- $mirror := .mirror -}}
-version: 0.1
-log:
-  level: {{ $root.Values.packageMirror.registry.env.logLevel | quote }}
-storage:
-  cache:
-    blobdescriptor: inmemory
-    blobdescriptorsize: {{ int $root.Values.packageMirror.registry.env.blobDescriptorSize }}
-  delete:
-    enabled: {{ $root.Values.packageMirror.registry.env.deleteEnabled }}
-  filesystem:
-    rootdirectory: /var/lib/registry
-    maxthreads: {{ int $root.Values.packageMirror.registry.env.filesystemMaxThreads }}
-http:
-  addr: {{ printf "0.0.0.0:%d" (int $mirror.port) | quote }}
-  debug:
-    addr: {{ printf "0.0.0.0:%d" (int $mirror.debugPort) | quote }}
-    prometheus:
-      enabled: true
-      path: /metrics
-proxy:
-  remoteurl: {{ $mirror.remoteUrl | quote }}
-  ttl: {{ $root.Values.packageMirror.registry.env.ttl | quote }}
-  {{- with (default $root.Values.packageMirror.registry.env.proxyUsername $mirror.proxyUsername) }}
-  username: {{ . | quote }}
-  {{- end }}
-  {{- with (default $root.Values.packageMirror.registry.env.proxyPassword $mirror.proxyPassword) }}
-  password: {{ . | quote }}
-  {{- end }}
-health:
-  storagedriver:
-    enabled: true
-    interval: 10s
-    threshold: 3
+{{- define "buildkit-service.workerNames" -}}
+{{- $names := list (include "buildkit-service.fullname" .) }}
+{{- range .Values.additionalWorkerPools }}
+{{- $name := required "additional worker name required" .name }}
+{{- if or (has $name $names) (not .selectorLabels) (not .nodeSelector) (not (hasKey . "replicas")) }}{{ fail "invalid additional worker pool" }}{{ end }}
+{{- $names = append $names $name }}
+{{- end }}
+{{- join "," $names }}
+{{- end }}
+
+{{- define "buildkit-service.workerAddress" -}}
+{{- printf "tcp://%s.%s.svc:%v" (include "buildkit-service.fullname" .) (include "buildkit-service.namespace" .) .Values.service.port -}}
+{{- end -}}
+
+{{- define "buildkit-service.validateModes" -}}
+{{- $default := default "default_mode" .defaultMode -}}
+{{- if not (regexMatch "^[a-zA-Z0-9_-]+$" $default) }}{{ fail "invalid defaultMode" }}{{ end -}}
+{{- if and .modes (not (hasKey .modes $default)) -}}
+{{- fail (printf "defaultMode %q must be a key in modes" $default) -}}
+{{- end -}}
+{{- $sum := 0 -}}
+{{- range $name, $mode := .modes -}}
+{{- if not (kindIs "map" $mode) }}{{ fail "each mode must be a map" }}{{ end -}}
+{{- if omit $mode "concurrency" "schedulingPolicy" "routingEnabled" }}{{ fail (printf "unknown setting for mode %s" $name) }}{{ end -}}
+{{- if not (regexMatch "^[a-zA-Z0-9_-]+$" $name) }}{{ fail "invalid mode name" }}{{ end -}}
+{{- if not (regexMatch "^[1-9][0-9]*$" (toJson $mode.concurrency)) }}{{ fail (printf "mode %s requires positive integer concurrency" $name) }}{{ end -}}
+{{- $sum = add $sum $mode.concurrency -}}
+{{- if and (hasKey $mode "routingEnabled") (not (kindIs "bool" $mode.routingEnabled)) }}{{ fail "routingEnabled must be boolean" }}{{ end -}}
+{{- if and $mode.routingEnabled (not $.acrRoutingTargets) }}{{ fail (printf "acrRoutingTargets is required for mode %s" $name) }}{{ end -}}
+{{- if not (has (default "context" $mode.schedulingPolicy) (list "context" "base_image")) -}}
+{{- fail (printf "invalid schedulingPolicy for mode %s" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- $limit := int64 (default .maxConcurrency .poolConcurrency) -}}
+{{- if lt $limit 0 }}{{ fail "max concurrency must be nonnegative" }}{{ end -}}
+{{- if and (gt $limit 0) (gt (int64 $sum) $limit) }}{{ fail "sum of mode concurrency exceeds max concurrency" }}{{ end -}}
+{{- with .acrRoutingTargets -}}
+{{- if or (not (kindIs "slice" .)) (lt (len .) 2) (gt (len .) 32) }}{{ fail "acrRoutingTargets requires 2 to 32 registry prefixes" }}{{ end -}}
+{{- $seen := dict -}}
+{{- range . -}}
+{{- if not (kindIs "string" .) }}{{ fail "routing targets must be strings" }}{{ end -}}
+{{- $prefix := trimAll "/" (trim .) -}}
+{{- $host := first (splitList "/" $prefix) -}}
+{{- $qualified := or (eq $host "localhost") (contains "." $host) (contains ":" $host) -}}
+{{- $address := "^([a-zA-Z0-9-]+([.][a-zA-Z0-9-]+)*|[[][a-fA-F0-9:]+[]])(:[0-9]+)?$" -}}
+{{- if or (hasPrefix "/" (trim .)) (not $qualified) (not (regexMatch $address $host)) }}{{ fail "invalid registry routing prefix" }}{{ end -}}
+{{- range rest (splitList "/" $prefix) -}}
+{{- if not (regexMatch "^[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*$" .) }}{{ fail "invalid registry routing path" }}{{ end -}}
+{{- end -}}
+{{- if hasKey $seen $prefix }}{{ fail "duplicate registry routing prefix" }}{{ end -}}
+{{- $_ := set $seen $prefix true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "buildkit-service.validateRouteRepositories" -}}
+{{- $repos := splitList "," .executor.publishRepositories -}}
+{{- $targets := .acrRoutingTargets -}}
+{{- /* A logical path can already contain the first target's prefix or have it prepended. */ -}}
+{{- $first := trimAll "/" (trim (first $targets)) -}}
+{{- $covered := false -}}
+{{- range $repo := $repos -}}
+{{- if or (eq $repo $first) (hasPrefix (printf "%s/" $first) $repo) -}}
+{{- range $path := list (join "/" (rest (splitList "/" $repo))) (trimPrefix (printf "%s/" $first) $repo) -}}
+{{- $matches := true -}}
+{{- range $raw := $targets -}}
+{{- $prefix := trimAll "/" (trim $raw) -}}
+{{- $parts := splitList "/" $prefix -}}
+{{- $base := join "/" (rest $parts) -}}
+{{- $dest := printf "%s/%s" $prefix $path -}}
+{{- if or (eq $path $base) (hasPrefix (printf "%s/" $base) $path) }}{{ $dest = printf "%s/%s" (first $parts) $path }}{{ end -}}
+{{- if not (has $dest $repos) }}{{ $matches = false }}{{ end -}}
+{{- end -}}
+{{- if $matches }}{{ $covered = true }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $covered }}{{ fail "publishRepositories must cover every routing target for at least one common image path" }}{{ end -}}
+{{- end -}}
+
+{{- define "buildkit-service.workerImage" -}}
+{{- default (include "buildkit-service.image" .) .Values.workerImage -}}
+{{- end -}}
+
+{{- define "buildkit-service.defaultImageTypeEnv" -}}
+{{- with .Values.defaultImageType -}}
+{{- if not (has . (list "oci" "nydus" "both")) }}{{ fail "invalid defaultImageType" }}{{ end -}}
+- name: BUILDCTL_DAEMON_DEFAULT_IMAGE_TYPE
+  value: {{ . | quote }}
+{{- end -}}
 {{- end -}}

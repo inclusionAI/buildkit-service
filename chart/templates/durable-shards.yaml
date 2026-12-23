@@ -1,0 +1,133 @@
+{{- if .Values.durableExecution.enabled }}
+{{- $a := .Values.durableExecution }}
+{{- range $name := list "maxObjectBytes" "inflightBytes" }}
+{{- $bytes := toString (get $a.filestore $name) }}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" $bytes)) (ne (toString (int64 $bytes)) $bytes) }}
+{{- fail (printf "filestore.%s must be a positive int64 byte count" $name) }}
+{{- end }}
+{{- end }}
+{{- if lt (int64 $a.filestore.inflightBytes) (int64 $a.filestore.maxObjectBytes) }}
+{{- fail "filestore.inflightBytes must be >= maxObjectBytes" }}
+{{- end }}
+{{- $reserve := toString $a.filestore.minFreeBytes }}
+{{- if kindIs "float64" $a.filestore.minFreeBytes }}{{ $reserve = toJson $a.filestore.minFreeBytes }}{{ end }}
+{{- if or (not (regexMatch "^(0|[1-9][0-9]*)$" $reserve)) (ne (toString (int64 $reserve)) $reserve) }}{{ fail "filestore.minFreeBytes must be a nonnegative int64 byte count" }}{{ end }}
+{{- range $shard := $a.filestore.shards }}
+{{- $size := toString (default $a.filestore.size $shard.size) }}
+{{- /* A new stream reserves an 8 MiB tranche plus filesystem metadata. */}}
+{{- if regexMatch "^[0-9]+(Ki|Mi|Gi|Ti|k|M|G|T)?$" $size }}
+{{- $units := dict "" 1 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 }}
+{{- $bytes := mul (int64 (regexFind "^[0-9]+" $size)) (get $units (regexFind "[A-Za-z]+$" $size)) }}
+{{- if le (sub $bytes (int64 $reserve)) 8388608 }}{{ fail "filestore.minFreeBytes must leave more than 8 MiB for uploads on each volume" }}{{ end }}
+{{- end }}
+{{- $id := required "Durable shard ID is required" $shard.id }}
+{{- $name := printf "%s-durable-shard-%s" $.Release.Name $id }}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $id)) }}{{ fail (printf "invalid durable shard resource name: %s" $name) }}{{ end }}
+{{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/shard" $id "durable.buildkit/role" "filestore" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- $class := $a.filestore.storageClassName }}
+  {{- if hasKey $shard "storageClassName" }}{{ $class = $shard.storageClassName }}{{ end }}
+  {{- if ne $class nil }}
+  storageClassName: {{ $class | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+spec:
+  clusterIP: None
+  selector: {{ $selector | toJson }}
+  ports:
+    - {name: http, port: 9011, targetPort: 9011}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "buildkit-service.namespace" $ }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels: {{ $selector | toJson }}
+  template:
+    metadata:
+      labels: {{ $selector | toJson }}
+    spec:
+      {{- with $a.nodeSelector }}
+      nodeSelector: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
+      imagePullSecrets: {{ . | nindent 8 }}
+      {{- end }}
+      # Shards are heavy IO components: prefer spreading them across nodes.
+      # The selector matches only this instance's filestore Pods so Entry and
+      # Executor Pods do not skew the spread; ScheduleAnyway keeps this a soft
+      # preference.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              durable.buildkit/instance: {{ $.Release.Name | quote }}
+              durable.buildkit/role: filestore
+      containers:
+        - name: filestore
+          image: {{ required "durableExecution.filestoreImage is required" $a.filestoreImage | quote }}
+          command: [buildctl-filestore]
+          args:
+            - "-id={{ $id }}"
+            - "-listen=:9011"
+            - "-dir=/data/files"
+            - "-max-concurrent={{ $a.filestore.maxConcurrent }}"
+            - "-inflight-bytes={{ $a.filestore.inflightBytes }}"
+            - "-max-object-bytes={{ $a.filestore.maxObjectBytes }}"
+            - "-min-free-bytes={{ $reserve }}"
+          env:
+            {{- if $a.liveLimits.enabled }}
+            {{- if $a.filestore.liveDirectory }}
+            - {name: BUILDKIT_LIVE_SHARD_ID, value: {{ $id | quote }}}
+            {{- end }}
+            - name: BUILDKIT_LIMITS_CONFIGMAP
+              value: {{ $.Release.Name }}-durable-limits
+            {{- end }}
+            - name: BUILDKIT_FILESTORE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $a.secretName | quote }}, key: shard-token}
+          ports: [{name: http, containerPort: 9011}]
+          readinessProbe:
+            tcpSocket: {port: http}
+          resources: {{ $a.filestore.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            {{- if $a.liveLimits.enabled }}
+            - {name: live-limits, mountPath: /etc/buildkit-limits, readOnly: true}
+            {{- end }}
+            - {name: data, mountPath: /data}
+      volumes:
+        {{- if $a.liveLimits.enabled }}
+        - name: live-limits
+          configMap:
+            name: {{ $.Release.Name }}-durable-limits
+        {{- end }}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ $name }}}
+{{- end }}
+{{- end }}

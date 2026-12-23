@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "buildkit-service.fullname" . }}-cache-metrics
+  name: {{ .Values.buildkitdCacheMetrics.configMapName | default (printf "%s-cache-metrics" (include "buildkit-service.fullname" .)) }}
   namespace: {{ include "buildkit-service.namespace" . }}
   labels:
     {{- include "buildkit-service.labels" . | nindent 4 }}

@@ -2,12 +2,22 @@
 {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray -}}
 {{- $topologySpread := .Values.packageMirror.topologySpread | default dict -}}
 {{- if gt (len $selectedMirrors) 0 }}
+{{- /* The registry never consumes the pip and npm client settings. Keep its
+       existing checksum stable for these two switches only. */}}
+{{- $registryContext := deepCopy $ }}
+{{- $_ := unset $registryContext.Values.packageMirror "p0" }}
 {{- range $selectedMirrors }}
+{{- if not .shareWith }}
+{{- $mirrorAffinity := mergeOverwrite (deepCopy ($.Values.packageMirror.affinity | default dict)) (.affinity | default dict) }}
+{{- $mirrorTolerations := concat ($.Values.packageMirror.tolerations | default list) (.tolerations | default list) }}
+{{- $mirrorAutoscaling := mergeOverwrite (deepCopy ($.Values.packageMirror.registry.autoscaling | default dict)) (.autoscaling | default dict) }}
 ---
 apiVersion: apps/v1
-# StatefulSet so each replica can own an RWO cache claim through
-# volumeClaimTemplates. Fewer replicas reduce cache partitioning and can improve
-# the hit rate for repeated base images and layers.
+# StatefulSet (was Deployment) so each replica owns a large per-replica PVC
+# via volumeClaimTemplates. The cluster only offers RWO disk storage classes,
+# so a big persistent cache cannot be shared across Deployment replicas.
+# Fewer, bigger replicas also partition the pull-through cache 4-ways instead
+# of 20-ways, which raises the hit rate for repeated base images/layers.
 kind: StatefulSet
 metadata:
   name: {{ include "buildkit-service.packageMirror.fullname" $ }}-registry-{{ .name }}
@@ -18,15 +28,17 @@ metadata:
 spec:
   serviceName: {{ .serviceName }}
   podManagementPolicy: Parallel
-  replicas: {{ default $.Values.packageMirror.deployment.replicaCount $.Values.packageMirror.registry.deployment.replicaCount }}
+  {{- if not $mirrorAutoscaling.enabled }}
+  replicas: {{ default (default $.Values.packageMirror.deployment.replicaCount $.Values.packageMirror.registry.deployment.replicaCount) .replicaCount }}
+  {{- end }}
   updateStrategy:
     type: RollingUpdate
   {{- if $.Values.packageMirror.registry.persistence.enabled }}
-  # The PVCs only hold cache; drop them with the StatefulSet so scale-downs
-  # and uninstalls do not leak paid disks.
+  # Keep scaled-in ordinal PVCs so a later HPA scale-out immediately reuses its
+  # warm LRU cache. Deleting the StatefulSet still removes its cache disks.
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Delete
-    whenScaled: Delete
+    whenScaled: Retain
   {{- end }}
   selector:
     matchLabels:
@@ -41,15 +53,12 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/package-mirror-configmap.yaml") $ | sha256sum }}
-        {{- with $.Values.packageMirror.registry.configRevision }}
-        package-mirror/config-revision: {{ . | quote }}
-        {{- end }}
+        checksum/config: {{ include (print $.Template.BasePath "/package-mirror-configmap.yaml") $registryContext | sha256sum }}
         {{- with $.Values.packageMirror.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- with $.Values.packageMirror.imagePullSecrets }}
+      {{- with (default $.Values.packageMirror.imagePullSecrets .imagePullSecrets) }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -57,10 +66,15 @@ spec:
         {{- toYaml $.Values.packageMirror.podSecurityContext | nindent 8 }}
       containers:
         - name: {{ printf "registry-%s" .name }}
-          image: {{ printf "%s:%s" $.Values.packageMirror.registry.image.repository $.Values.packageMirror.registry.image.tag }}
-          imagePullPolicy: {{ $.Values.packageMirror.registry.image.pullPolicy }}
+          image: {{ printf "%s:%s" (default $.Values.packageMirror.registry.image.repository .image.repository) (default $.Values.packageMirror.registry.image.tag .image.tag) }}
+          imagePullPolicy: {{ default $.Values.packageMirror.registry.image.pullPolicy .image.pullPolicy }}
           securityContext:
             {{- toYaml $.Values.packageMirror.securityContext | nindent 12 }}
+          env:
+            # Distribution v3 otherwise tries localhost:4318 every 10 seconds
+            # even when no OpenTelemetry collector is deployed.
+            - name: OTEL_TRACES_EXPORTER
+              value: none
           ports:
             - name: {{ .portName }}
               containerPort: {{ .port }}
@@ -85,7 +99,7 @@ spec:
             failureThreshold: {{ $.Values.packageMirror.registry.readinessProbe.failureThreshold }}
             successThreshold: {{ $.Values.packageMirror.registry.readinessProbe.successThreshold }}
           resources:
-            {{- toYaml (default $.Values.packageMirror.resources $.Values.packageMirror.registry.resources) | nindent 12 }}
+            {{- toYaml (default (default $.Values.packageMirror.resources $.Values.packageMirror.registry.resources) .resources) | nindent 12 }}
           volumeMounts:
             {{- if $.Values.packageMirror.registry.persistence.enabled }}
             - name: {{ printf "cache-registry-%s" .name }}
@@ -98,12 +112,11 @@ spec:
             - name: {{ printf "cache-registry-%s" .name }}
               mountPath: /var/lib/registry
             {{- end }}
-            - name: registry-config
+            - name: {{ ternary "registry-config" (include "buildkit-service.packageMirror.configVolumeName" $) (ne .configSecretName "") }}
               # Distribution v3 reads /etc/distribution/config.yml (v2 used
               # /etc/docker/registry/config.yml).
               mountPath: /etc/distribution/config.yml
-              subPath: config.yml
-              readOnly: true
+              subPath: {{ ternary "config.yml" (printf "registry-%s-config.yml" .name) (ne .configSecretName "") }}
         {{- if $.Values.packageMirror.registry.cacheMetrics.enabled }}
         # Cache-usage exporter: reports registry_mirror cache used/total bytes
         # from this mirror's /var/lib/registry volume.
@@ -124,6 +137,10 @@ spec:
               value: {{ printf "%s=/var/lib/registry" .name | quote }}
             - name: DIR_STATS_TTL_SECONDS
               value: {{ $.Values.packageMirror.registry.cacheMetrics.dirStatsTtlSeconds | quote }}
+            # Registry targets own a dedicated PVC, so filesystem block usage
+            # is the cache usage. Avoid recursively walking multi-TiB caches.
+            - name: USED_BYTES_MODE
+              value: filesystem
           ports:
             - name: {{ $.Values.packageMirror.registry.cacheMetrics.portName }}
               containerPort: {{ $.Values.packageMirror.registry.cacheMetrics.port }}
@@ -209,7 +226,7 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $.Values.packageMirror.affinity }}
+      {{- with $mirrorAffinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -223,17 +240,19 @@ spec:
               {{- include "buildkit-service.packageMirror.registrySelectorLabels" $ | nindent 14 }}
               app.kubernetes.io/component: {{ .serviceName }}
       {{- end }}
-      {{- with $.Values.packageMirror.tolerations }}
+      {{- with $mirrorTolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
-        - name: registry-config
-          secret:
-            secretName: {{ include "buildkit-service.packageMirror.fullname" $ }}-registry-{{ .name }}-config
         - name: {{ include "buildkit-service.packageMirror.configVolumeName" $ }}
           configMap:
             name: {{ include "buildkit-service.packageMirror.fullname" $ }}
+        {{- if .configSecretName }}
+        - name: registry-config
+          secret:
+            secretName: {{ .configSecretName }}
+        {{- end }}
         {{- if $.Values.packageMirror.persistence.enabled }}
         - name: {{ include "buildkit-service.packageMirror.cacheVolumeName" $ }}
           persistentVolumeClaim:
@@ -265,6 +284,7 @@ spec:
         {{- end }}
   {{- end }}
       {{- end }}
+{{- end }}
 {{- end }}
 
 {{- end }}

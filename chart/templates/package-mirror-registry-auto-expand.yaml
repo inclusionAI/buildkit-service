@@ -1,0 +1,35 @@
+{{- if .Values.packageMirror.enabled }}
+{{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray -}}
+{{- range $selectedMirrors }}
+{{- if and (not .shareWith) (.autoExpand.enabled | default false) }}
+---
+apiVersion: storage.alibabacloud.com/v1alpha1
+kind: StorageAutoScalerPolicy
+metadata:
+  name: {{ printf "%s-registry-%s" (include "buildkit-service.packageMirror.fullname" $) .name | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .serviceName }}
+spec:
+  namespaces:
+    - {{ include "buildkit-service.packageMirror.namespace" $ }}
+  pvcSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/name: {{ include "buildkit-service.packageMirror.name" $ }}-registry
+      app.kubernetes.io/component: {{ .serviceName }}
+  conditions:
+    - name: disk-usage-high
+      key: volume-capacity-used-percentage
+      operator: Gt
+      values:
+        - {{ default $.Values.packageMirror.registry.autoExpand.thresholdPercent .autoExpand.thresholdPercent | quote }}
+  actions:
+    - name: expand-volume
+      type: volume-expand
+      params:
+        scale: {{ default $.Values.packageMirror.registry.autoExpand.scale .autoExpand.scale | quote }}
+        limits: {{ default $.Values.packageMirror.registry.autoExpand.limit .autoExpand.limit | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,14 @@
+{{- if and .Values.durableExecution.enabled .Values.durableExecution.entry.internalLoadBalancer }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-ga-origin
+  namespace: {{ include "buildkit-service.namespace" . }}
+  annotations:
+    {{- required "set entry.loadBalancerAnnotations for your internal load balancer" .Values.durableExecution.entry.loadBalancerAnnotations | toYaml | nindent 4 }}
+spec:
+  type: LoadBalancer
+  selector: {durable.buildkit/instance: {{ .Release.Name | quote }}, durable.buildkit/role: entry}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+{{- end }}

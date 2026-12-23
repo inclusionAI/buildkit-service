@@ -1,0 +1,64 @@
+# 构建 HTTP API
+
+[English](../buildctl-daemon.md) · 简体中文 · [本地示例](../../README.zh-CN.md#快速上手)
+
+使用 `/v1/builds`，持久化入口也支持 `/v2/builds`。同一任务始终使用原入口。启用鉴权时通过 HTTPS 发送 `Authorization: Bearer <token>`，不要把凭据写进 URL。
+
+## 配置单进程 Helm 部署
+
+在守护进程所在命名空间创建包含非空 `token` 键的 Secret，将 `buildctlDaemon.auth.existingSecret` 设置为它的名称。默认引用 `<daemon-name>-token`。Canary 默认共用该 Secret，也可用 `buildctlDaemonCanary.tokenSecretName` 单独指定。显式传入空的 `--auth-token` 会导致启动失败。仅在无需鉴权时省略此参数。
+
+从 Helm 管理的令牌迁移时，先用不同名称创建新 Secret 再升级。轮换令牌后重启相关 Pod。如需 Helm 管理 Secret，安装时注入 `buildctlDaemon.auth.token` 并留空 `existingSecret`。Helm 会在发布历史中保存传入的配置值。持久化模式单独配置凭据，详见[持久化构建](distributed-daemon.md)。
+
+## 提交构建上下文
+
+使用 POST 提交 multipart 表单。每份 ZIP 只包含一个上下文，Dockerfile 位于根目录或唯一的顶层目录中。需要隔离产物时使用独立标签。
+
+| 字段 | 行为 |
+| --- | --- |
+| `file`、`image` | ZIP 必填。镜像地址优先使用表单值，其次为上下文内 `metadata.json` 的 `target`。至少提供一个地址。 |
+| `image_type`、`push` | Helm 通过 `BUILDCTL_DAEMON_DEFAULT_IMAGE_TYPE` 默认选择 `oci`，未设环境变量时沿用 `nydus`。显式传入的 `oci`、`nydus` 或 `both` 优先。Nydus 追加 `_nydus_v3`。默认推送，设为 false 仍执行导出但不发布。 |
+| `sync`、`mode` | `sync=true` 等待终态，否则异步接单返回 202。省略 `mode` 时使用部署配置中的默认队列，初始名称为 `default_mode`。 |
+| `timeout_seconds`、`retry`、`retry-interval` | 任务超时秒数、额外重试次数和间隔秒数。默认重试 3 次，间隔 10 秒。重试次数为 0 时关闭构建级重试。 |
+| `target`、`no_cache`、`build_arg.NAME` | Dockerfile 阶段、禁用前端缓存和构建参数。不要在构建参数中放入凭据。 |
+
+### 选择构建模式
+
+省略 `mode` 即可跟随部署的默认配置。默认配置下，`routed_target` 与请求的镜像地址一致。各模式的 `routingEnabled` 决定是否启用镜像仓库路由。未知模式名返回 HTTP 400。
+
+在 `buildctlDaemon`、`buildctlDaemonCanary` 或 `durableExecution` 中自行命名。配置非空的 `modes` 时，必须包含 `defaultMode` 指定的名称。升级时保留已有名称，确保旧客户端和在途任务仍能匹配。单进程入口为每个显式配置的模式建立队列。
+
+```yaml
+buildctlDaemon:
+  defaultMode: standard
+  modes:
+    standard:
+      concurrency: 2
+    cached:
+      concurrency: 4
+      schedulingPolicy: base_image
+```
+
+`schedulingPolicy` 控制单进程 Worker 亲和性。默认 `context` 根据完整构建上下文调度。`base_image` 按 Dockerfile 基础镜像分组，无法解析基础镜像或命中带标签的 `sharedBaseImage`（环境变量 `BUILDCTL_DAEMON_SHARED_BASE_IMAGE`）时回退到上下文。仓库路由独立配置。持久化模式共享执行器容量，不使用单进程亲和策略。
+
+### 选择等待方式
+
+- 默认异步请求在接单时返回 HTTP 202 和 `id`。保存集合地址和 ID。回执丢失时先查询任务列表，重复提交可能创建新任务。
+- `sync=true` 正常等待完成时返回 HTTP 200，仍须检查 `status`。连接断开可能取消未完成任务。需要断线后继续执行时使用异步提交。
+- 同一选项只放在表单中，避免查询参数与表单的优先级差异。持久化入口未配置推送仓库时须显式设置 `push=false`。
+
+## 查询结果
+
+对启用鉴权的入口，将 `BUILDS_URL` 设为完整的构建集合地址，使用接单返回的 `id` 查询。
+
+```bash
+curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" "${BUILDS_URL:?}/${ID:?}"
+curl -fsS -H "Authorization: Bearer ${BUILDCTL_TOKEN:?}" "$BUILDS_URL/$ID/logs?tail_bytes=8192"
+```
+
+- GET 集合地址列出任务。查询单个任务的 `status`，在 `queued` 和 `running` 时继续轮询。终态为 `succeeded`、`failed` 或 `canceled`。日志可能晚于状态更新。
+- DELETE 任务或 POST 到任务的 `/cancel` 请求取消。此时仓库写入可能已完成。
+- `image` 保留请求地址。单进程入口入队前确定 `routed_target`。持久化入口开启路由时，异步 202 中该字段为空。按 ID 轮询，执行器在首次 Solve 前固定目标，重试沿用该值。
+- 启用镜像查询后，通过 `HEAD /v1/images?image=<编码后的引用>` 检查 manifest。200 表示存在，404 表示缺失，502 表示上游错误。V2 别名仅覆盖构建接口。
+
+参见[持久化构建](distributed-daemon.md)和[排障指南](observability.md)。

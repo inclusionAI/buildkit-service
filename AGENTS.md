@@ -1,20 +1,7 @@
-# Development guidelines
+# Working in BuildKit Service
 
-## Start here
-
-Read the current diff and the relevant guide; preserve existing work.
-
-- [README](README.md): project overview and build commands.
-- [Local development](deploy/local/README.md): source rebuilds, environment lifecycle and recovery.
-- [E2E guide](tests/e2e/README.md) and [CI](.github/workflows/ci.yml): validation commands and coverage.
-
-## Changes
-
-- Keep changes focused, follow nearby conventions and preserve compatibility unless the task requires otherwise. Prefer clear functions over new frameworks.
-- Use Make entry points. Keep static local configuration in `deploy/local/`, Python dependencies in `pyproject.toml` / `uv.lock`, and tool versions/checksums in `tests/e2e/dependencies.json`.
-- Operate only on the intended environment; preserve its data during routine recovery and do not change global Docker or Kubernetes settings. Keep credentials and generated evidence out of Git, under ignored `artifacts/`.
-
-## Verification and handoff
-
-- Run checks appropriate to the change and add regression tests for meaningful failure cases. Verify deployed behavior for build/deployment changes; distinguish emulated amd64 from native results.
-- Review the final diff, update affected documentation, and report results and remaining limitations. Keep Markdown paragraphs on single source lines and avoid unrelated formatting changes.
+1. Check `git status --short --branch` and preserve unrelated work. Start with the [README](README.md) and locate the affected component in the [development guide](docs/development.md).
+2. Trace the caller and tests before editing. For HTTP changes, check both standalone and durable paths against the [API contract](docs/buildctl-daemon.md) and [compatibility suite](docs/v1-compat-regression.md). For schema changes, append and register a migration, then test upgrades and repeated application.
+3. Write Go comments in English. Explain invariants and failure boundaries. Keep task history in Git. Never commit credentials, local paths or generated reports.
+4. Keep the README focused on a first build. Link new guides from the [docs index](docs/README.md). Update English and existing Chinese counterparts together. Keep credentials, site-specific runbooks and production values outside the repository. Use synthetic data for offline chart checks.
+5. Run the [relevant checks](docs/development.md#verification) from the repository root. Stage intended new Go files before `make fmt-check`. Review the staged diff and report skipped checks. Confirm the target before running tests that publish, delete or deploy.

@@ -1,20 +1,7 @@
-# The buildkit-service image: layers the HTTP build API (buildctl-daemon,
-# buildctl-batch), debug tools (grpcurl, curl) and CNI plugins on top of the
-# upstream Nydus-enabled BuildKit image
-# (https://github.com/nydusaccelerator/buildkit). The result serves both chart
-# roles: the buildkitd worker `image` (CNI-capable, plugins in /usr/lib/cni
-# matching the chart's default cniBinaryPath) and `buildctlDaemon.image`.
-#
-# Build from the repository root:
-#   docker buildx build --platform linux/amd64 \
-#     -f chart/images/buildkit/Dockerfile \
-#     -t ghcr.io/inclusionai/buildkit-service/buildctl-daemon:dev --push .
-#
-# Override BASE_IMAGE to layer on a different BuildKit image:
-#   docker buildx build --build-arg BASE_IMAGE=moby/buildkit:latest ...
-ARG BASE_IMAGE=ghcr.io/nydusaccelerator/buildkit:v0.31.1-nydus.1
+# Build from the repository root. Override BASE_IMAGE for another BuildKit distribution.
+ARG BASE_IMAGE=moby/buildkit:v0.35.2
 
-ARG GO_IMAGE=golang:1.23
+ARG GO_IMAGE=golang:1.25
 ARG ALPINE_IMAGE=alpine:3.22
 
 FROM ${GO_IMAGE} AS builder
@@ -30,9 +17,9 @@ COPY internal/ internal/
 COPY pkg/ pkg/
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -o /out/buildctl-daemon ./cmd/buildctl-daemon && \
+    go build -trimpath -o /out/buildctl-daemon ./cmd/buildctl-daemon && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -o /out/buildkit-observer ./cmd/buildkit-observer && \
+    go build -trimpath -o /out/buildctl-filestore ./cmd/buildctl-filestore && \
     CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -tags netgo,osusergo -ldflags '-linkmode external -extldflags "-static"' \
     -o /out/buildctl-batch ./cmd/buildctl-batch && \
@@ -64,6 +51,6 @@ RUN if command -v apk >/dev/null 2>&1; then \
     fi
 COPY --from=cni-plugins /out/ /usr/lib/cni/
 COPY --from=builder /out/buildctl-daemon /usr/bin/buildctl-daemon
-COPY --from=builder /out/buildkit-observer /usr/bin/buildkit-observer
+COPY --from=builder /out/buildctl-filestore /usr/bin/buildctl-filestore
 COPY --from=builder /out/buildctl-batch /usr/bin/buildctl-batch
 COPY --from=builder /out/grpcurl /usr/bin/grpcurl

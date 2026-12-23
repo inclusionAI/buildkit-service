@@ -1,4 +1,0 @@
-ARG BASE_IMAGE
-FROM ${BASE_IMAGE}
-COPY tests/e2e/fixture.py /fixture.py
-ENTRYPOINT ["python3", "/fixture.py"]

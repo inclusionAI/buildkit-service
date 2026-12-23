@@ -1,0 +1,352 @@
+{{- if and .Values.packageMirror.enabled .Values.packageMirror.git.hashSharding.enabled }}
+{{- $namespace := include "buildkit-service.packageMirror.namespace" . -}}
+{{- $baseName := include "buildkit-service.packageMirror.gitFullname" . -}}
+{{- $shardName := printf "%s-shard" $baseName -}}
+{{- $shardService := printf "%s-shards" $baseName -}}
+{{- $routerName := printf "%s-router" $baseName -}}
+{{- $canaryService := printf "%s-hash-canary" $baseName -}}
+{{- $scriptsName := printf "%s-hash-scripts" $baseName -}}
+{{- $shardCount := int .Values.packageMirror.git.hashSharding.shardCount -}}
+{{- $image := .Values.packageMirror.git.hashSharding.image -}}
+{{- if not $image -}}
+{{- $image = printf "%s:%s" .Values.packageMirror.git.image.repository .Values.packageMirror.git.image.tag -}}
+{{- end -}}
+{{- $shards := list -}}
+{{- range $index := until $shardCount -}}
+{{- $shards = append $shards (printf "%s-%d.%s.%s.svc.cluster.local:%d" $shardName $index $shardService $namespace (int $.Values.packageMirror.git.port)) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $scriptsName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-hash-scripts
+data:
+  git-cache-server.py: |
+{{ .Files.Get "images/git-cache/git-cache-server.py" | indent 4 }}
+  git-cache-router.py: |
+{{ .Files.Get "images/git-cache/git-cache-router.py" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $shardService }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-shard
+spec:
+  clusterIP: None
+  ports:
+    - name: {{ .Values.packageMirror.git.portName }}
+      port: {{ .Values.packageMirror.git.port }}
+      targetPort: {{ .Values.packageMirror.git.portName }}
+      protocol: {{ .Values.packageMirror.git.protocol }}
+  selector:
+    {{- include "buildkit-service.packageMirror.gitShardSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: git-shard
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $shardName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-shard
+spec:
+  serviceName: {{ $shardService }}
+  replicas: {{ $shardCount }}
+  podManagementPolicy: Parallel
+  # RWO cache shards are stateful infrastructure, not disposable workers.
+  # Updates are intentionally deleted one ordinal at a time after its disk is
+  # detached; automatic rolling plus node scale-down can strand an ESSD attach.
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.gitShardSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: git-shard
+  template:
+    metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+      labels:
+        {{- include "buildkit-service.packageMirror.gitShardSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: git-shard
+    spec:
+      terminationGracePeriodSeconds: 120
+      {{- with .Values.packageMirror.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      nodeSelector:
+        {{- toYaml .Values.packageMirror.git.hashSharding.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.packageMirror.git.hashSharding.tolerations | nindent 8 }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "buildkit-service.packageMirror.gitShardSelectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: git-shard
+      containers:
+        - name: git
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.packageMirror.git.image.pullPolicy }}
+          command:
+            - /sbin/tini
+            - -g
+            - --
+            - python3
+            - /opt/git-cache/git-cache-server.py
+          env:
+            - name: GIT_CACHE_ROOT
+              value: /var/cache/git-mirror
+            - name: GIT_CACHE_PORT
+              value: {{ .Values.packageMirror.git.port | quote }}
+            - name: GIT_CACHE_HEALTH_PORT
+              value: {{ .Values.packageMirror.git.healthPort | quote }}
+            - name: GIT_CACHE_MAX_HANDLER_THREADS
+              value: {{ .Values.packageMirror.git.env.maxHandlerThreads | quote }}
+            - name: GIT_CACHE_TTL_SECONDS
+              value: {{ .Values.packageMirror.git.env.cacheTtlSeconds | quote }}
+            - name: GIT_CACHE_MAX_ACTIVE_REQUESTS
+              value: {{ .Values.packageMirror.git.hashSharding.env.maxActiveRequests | quote }}
+            - name: GIT_CACHE_BUSY_TIMEOUT_SECONDS
+              value: {{ .Values.packageMirror.git.env.busyTimeoutSeconds | quote }}
+            - name: GIT_CACHE_UPSTREAM_SCHEME
+              value: {{ .Values.packageMirror.git.env.upstreamScheme | quote }}
+            - name: GIT_CACHE_GIT_TIMEOUT_SECONDS
+              value: {{ .Values.packageMirror.git.env.gitTimeoutSeconds | quote }}
+            - name: GIT_CACHE_ERROR_COOLDOWN_SECONDS
+              value: {{ .Values.packageMirror.git.env.errorCooldownSeconds | quote }}
+            - name: GIT_CACHE_MAX_CONCURRENT_CLONES
+              value: {{ .Values.packageMirror.git.hashSharding.env.maxConcurrentClones | quote }}
+            - name: GIT_CACHE_PACK_THREADS
+              value: {{ .Values.packageMirror.git.env.packThreads | quote }}
+            - name: GIT_CACHE_PACK_WINDOW_MEMORY
+              value: {{ .Values.packageMirror.git.env.packWindowMemory | quote }}
+            - name: GIT_CACHE_PACK_DELTA_CACHE_SIZE
+              value: {{ .Values.packageMirror.git.env.packDeltaCacheSize | quote }}
+            - name: GIT_CACHE_MAX_DISK_BYTES
+              value: {{ .Values.packageMirror.git.hashSharding.env.maxDiskBytes | quote }}
+            - name: GIT_CACHE_GC_INTERVAL_SECONDS
+              value: {{ .Values.packageMirror.git.env.gcIntervalSeconds | quote }}
+            - name: GIT_CACHE_GC_TARGET_RATIO
+              value: {{ .Values.packageMirror.git.env.gcTargetRatio | quote }}
+            - name: GIT_CACHE_ACCESS_TOUCH_INTERVAL_SECONDS
+              value: {{ .Values.packageMirror.git.env.accessTouchIntervalSeconds | quote }}
+          ports:
+            - name: {{ .Values.packageMirror.git.portName }}
+              containerPort: {{ .Values.packageMirror.git.port }}
+              protocol: {{ .Values.packageMirror.git.protocol }}
+            - name: {{ .Values.packageMirror.git.healthPortName }}
+              containerPort: {{ .Values.packageMirror.git.healthPort }}
+              protocol: {{ .Values.packageMirror.git.protocol }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.packageMirror.git.healthPortName }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.packageMirror.git.healthPortName }}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.packageMirror.git.hashSharding.resources | nindent 12 }}
+          volumeMounts:
+            - name: cache-git
+              mountPath: /var/cache/git-mirror
+            - name: scripts
+              mountPath: /opt/git-cache
+              readOnly: true
+      volumes:
+        {{- if not .Values.packageMirror.git.hashSharding.persistence.enabled }}
+        - name: cache-git
+          emptyDir:
+            sizeLimit: {{ .Values.packageMirror.git.hashSharding.cacheSizeLimit }}
+        {{- end }}
+        - name: scripts
+          configMap:
+            name: {{ $scriptsName }}
+  {{- if .Values.packageMirror.git.hashSharding.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: cache-git
+        {{- with .Values.packageMirror.git.hashSharding.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.packageMirror.git.hashSharding.persistence.accessModes | nindent 10 }}
+        {{- with .Values.packageMirror.git.hashSharding.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.packageMirror.git.hashSharding.persistence.size }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $routerName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-router
+spec:
+  replicas: {{ .Values.packageMirror.git.hashSharding.router.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: git-router
+  template:
+    metadata:
+      labels:
+        {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: git-router
+    spec:
+      {{- with .Values.packageMirror.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      nodeSelector:
+        {{- toYaml .Values.packageMirror.git.hashSharding.router.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.packageMirror.git.hashSharding.router.tolerations | nindent 8 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: git-router
+      containers:
+        # Keep the container name `git` so the existing mirror dashboard can
+        # apply its normal readiness/memory probe contract to router Pods too.
+        - name: git
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.packageMirror.git.image.pullPolicy }}
+          command:
+            - /sbin/tini
+            - -g
+            - --
+            - python3
+            - /opt/git-cache/git-cache-router.py
+          env:
+            - name: GIT_ROUTER_PORT
+              value: {{ .Values.packageMirror.git.port | quote }}
+            - name: GIT_ROUTER_HEALTH_PORT
+              value: {{ .Values.packageMirror.git.healthPort | quote }}
+            - name: GIT_ROUTER_TIMEOUT_SECONDS
+              value: {{ .Values.packageMirror.git.hashSharding.router.timeoutSeconds | quote }}
+            - name: GIT_ROUTER_MAX_HANDLER_THREADS
+              value: {{ .Values.packageMirror.git.hashSharding.router.maxHandlerThreads | quote }}
+            - name: GIT_ROUTER_SHARDS
+              value: {{ join "," $shards | quote }}
+          ports:
+            - name: {{ .Values.packageMirror.git.portName }}
+              containerPort: {{ .Values.packageMirror.git.port }}
+              protocol: {{ .Values.packageMirror.git.protocol }}
+            - name: {{ .Values.packageMirror.git.healthPortName }}
+              containerPort: {{ .Values.packageMirror.git.healthPort }}
+              protocol: {{ .Values.packageMirror.git.protocol }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.packageMirror.git.healthPortName }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.packageMirror.git.healthPortName }}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.packageMirror.git.hashSharding.router.resources | nindent 12 }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/git-cache
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ $scriptsName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $canaryService }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-router
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  ports:
+    - name: http
+      port: {{ .Values.packageMirror.service.port }}
+      targetPort: {{ .Values.packageMirror.git.portName }}
+      protocol: {{ .Values.packageMirror.git.protocol }}
+  selector:
+    {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: git-router
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $shardName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-shard
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.gitShardSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: git-shard
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $routerName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-router
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: git-router
+{{- end }}

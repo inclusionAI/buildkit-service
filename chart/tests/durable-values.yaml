@@ -1,0 +1,90 @@
+# Offline rendering fixture. check_durable.py provides synthetic image digests.
+namespaceOverride: ""
+registries:
+  - name: example
+    host: registry.example.com
+fullnameOverride: worker-standard
+imagePullSecrets:
+  create: false
+  name: example-pull
+buildctlDaemon:
+  enabled: false
+metricsAggregator:
+  enabled: false
+packageMirror:
+  enabled: false
+
+deployment:
+  exposeServices: false
+  replicas: 2
+  selectorLabels:
+    example-pool: standard
+  nodeSelector:
+    example.com/role: worker
+additionalWorkerPools:
+  - name: worker-large
+    replicas: 1
+    selectorLabels:
+      example-pool: large
+    nodeSelector:
+      example.com/size: large
+    extraTolerations:
+      - key: example.com/size
+        value: large
+        effect: NoSchedule
+
+postgresql:
+  enabled: true
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.6
+  storage:
+    size: 4Gi
+durableExecution:
+  enabled: true
+  disablePDB: true
+  secretName: example-credentials  # pragma: allowlist secret
+  requirePinnedImages: true
+  poolConcurrency: 8
+  liveLimits:
+    enabled: true
+    limits:
+      poolConcurrency: 8
+      uploadConcurrency: 2
+      executorConcurrency: 4
+      exportConcurrency: 4
+      publicationConcurrency: 1
+      workerConcurrency: 3
+      nodeConcurrency: 6
+      shardConcurrency: 2
+  entry:
+    replicas: 2
+    uploadConcurrency: 2
+    internalLoadBalancer: true
+    loadBalancerAnnotations:
+      example.com/network: private
+    mountRegistry: false
+    maxBuildTime: 2h
+  executor:
+    replicas: 2
+    concurrency: 4
+    workerDiscovery:
+      enabled: true
+      labelSelector: example-pool in (standard,large)
+      workerConcurrency: 3
+      nodeConcurrency: 6
+    directPush: true
+    directReuse: true
+    dockerConfigSecret: example-push  # pragma: allowlist secret
+    publishRepositories: registry.example.com/team
+    strategy:
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
+      type: RollingUpdate
+  filestore:
+    liveDirectory: true
+    maxConcurrent: 2
+    maxObjectBytes: "134217728"
+    inflightBytes: "268435456"
+    size: 1Gi
+    shards: [{id: a}, {id: b}, {id: c}]

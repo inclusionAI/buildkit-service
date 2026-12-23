@@ -1,0 +1,28 @@
+--- a/src/dlcon.cc
++++ b/src/dlcon.cc
+@@ -505,2 +505,12 @@
+-				if (0 == hDataLen)
+-					return HINT_MORE;
++				if (0 == hDataLen)
++				{
++					// A preceding pipelined response can leave a partial header
++					// at the end. Never interpret read(fd, buf, 0) as peer EOF.
++					inBuf.move();
++					if (!inBuf.freecapa())
++					{
++						sErrorMsg = "Response header too large";
++						return EFLAG_JOB_BROKEN | HINT_RECONNECT_NOW;
++					}
++					return HINT_MORE;
++				}
+--- a/src/job.cc
++++ b/src/job.cc
+@@ -909,2 +909,6 @@
+-		if (limit <= 0)
+-			return R_DISCON;
++		// The final bytes can be sent before DlFinish publishes completion.
++		// Match the normal post-send success path on the next wakeup.
++		if (fistate == fileitem::FIST_COMPLETE && m_nSendPos == nBodySizeSoFar)
++			return return_stream_ok();
++		if (limit <= 0)
++			return R_DISCON;

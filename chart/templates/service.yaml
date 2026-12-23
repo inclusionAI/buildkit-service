@@ -1,4 +1,4 @@
-{{- if .Values.buildkit.enabled }}
+{{- if (and .Values.buildkit.enabled (ne .Values.deployment.exposeServices false)) }}
 apiVersion: v1
 kind: Service
 metadata:

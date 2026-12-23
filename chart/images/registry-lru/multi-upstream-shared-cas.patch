@@ -1,0 +1,709 @@
+diff --git a/configuration/configuration.go b/configuration/configuration.go
+index 39212128..44245b40 100644
+--- a/configuration/configuration.go
++++ b/configuration/configuration.go
+@@ -698,6 +698,22 @@ type Proxy struct {
+ 	// RemoteURL is the URL of the remote registry
+ 	RemoteURL string `yaml:"remoteurl"`
+ 
++	// Hosts selects this upstream from the incoming HTTP Host header. It is
++	// optional for backwards compatibility with single-upstream caches.
++	Hosts []string `yaml:"hosts,omitempty"`
++
++	// Namespace prefixes only the local repository metadata. Blob payloads
++	// remain in Distribution's global content-addressed store and can therefore
++	// be reused by every configured upstream.
++	Namespace string `yaml:"namespace,omitempty"`
++
++	// StrictHosts rejects repository requests whose Host is not configured.
++	// This prevents an unknown mirror endpoint from silently using RemoteURL.
++	StrictHosts bool `yaml:"stricthosts,omitempty"`
++
++	// Upstreams adds source-aware routes to the same pull-through cache.
++	Upstreams []ProxyUpstream `yaml:"upstreams,omitempty"`
++
+ 	// Username of the hub user
+ 	Username string `yaml:"username"`
+ 
+@@ -724,6 +740,19 @@ type Proxy struct {
+ 	LRU LRU `yaml:"lru,omitempty"`
+ }
+ 
++// ProxyUpstream configures an additional remote registry selected by the
++// incoming mirror Host. Repository metadata is isolated by Namespace while
++// immutable blob payloads share the global digest-addressed store.
++type ProxyUpstream struct {
++	Name      string      `yaml:"name"`
++	Hosts     []string    `yaml:"hosts"`
++	RemoteURL string      `yaml:"remoteurl"`
++	Namespace string      `yaml:"namespace"`
++	Username  string      `yaml:"username,omitempty"`
++	Password  string      `yaml:"password,omitempty"`
++	Exec      *ExecConfig `yaml:"exec,omitempty"`
++}
++
+ // LRU configures capacity-based least-recently-used eviction.
+ type LRU struct {
+ 	Enabled       bool          `yaml:"enabled,omitempty"`
+diff --git a/registry/proxy/proxyblobstore.go b/registry/proxy/proxyblobstore.go
+index 5988480e..2f6fc8be 100644
+--- a/registry/proxy/proxyblobstore.go
++++ b/registry/proxy/proxyblobstore.go
+@@ -2,6 +2,7 @@ package proxy
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"net/http"
+ 	"strconv"
+@@ -14,6 +15,7 @@ import (
+ 	"github.com/distribution/distribution/v3"
+ 	"github.com/distribution/distribution/v3/internal/dcontext"
+ 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
++	"github.com/distribution/distribution/v3/registry/storage"
+ 	"github.com/distribution/reference"
+ )
+ 
+@@ -73,15 +75,77 @@ func (pbs *proxyBlobStore) copyContent(ctx context.Context, dgst digest.Digest,
+ func (pbs *proxyBlobStore) serveLocal(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) (bool, error) {
+ 	localDesc, err := pbs.localStore.Stat(ctx, dgst)
+ 	if err != nil {
+-		// Stat can report a zero sized file here if it's checked between creation
+-		// and population.  Return nil error, and continue
+-		return false, nil
++		if err != distribution.ErrBlobUnknown {
++			// Stat can report a zero sized file here if it is checked between
++			// creation and population. Preserve the existing miss behavior.
++			return false, nil
++		}
++		mounted, mountErr := pbs.mountSharedBlob(ctx, dgst)
++		if mountErr != nil {
++			return false, mountErr
++		}
++		if !mounted {
++			return false, nil
++		}
++		localDesc, err = pbs.localStore.Stat(ctx, dgst)
++		if err != nil {
++			return false, err
++		}
+ 	}
+ 
+ 	proxyMetrics.BlobPush(uint64(localDesc.Size), true)
+ 	return true, pbs.localStore.ServeBlob(ctx, w, r, dgst)
+ }
+ 
++// mountSharedBlob validates that the requested upstream repository exposes
++// dgst, then creates only a repository link to bytes already present in the
++// global content-addressed store. Manifests and tags remain upstream-scoped;
++// identical immutable layer bytes are not downloaded or stored twice.
++func (pbs *proxyBlobStore) mountSharedBlob(ctx context.Context, dgst digest.Digest) (bool, error) {
++	if pbs.scheduler == nil {
++		return false, nil
++	}
++	sourceRef, ok := pbs.scheduler.AnyBlobReference(dgst)
++	if !ok || sourceRef.Name() == pbs.repositoryName.Name() {
++		return false, nil
++	}
++	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
++		return false, err
++	}
++	if _, err := pbs.remoteStore.Stat(ctx, dgst); err != nil {
++		// Never expose a shared blob unless the selected upstream confirms
++		// that it belongs to the requested repository and credentials.
++		return false, err
++	}
++
++	writer, err := pbs.localStore.Create(ctx, storage.WithMountFrom(sourceRef))
++	var mounted distribution.ErrBlobMounted
++	if errors.As(err, &mounted) {
++		blobRef, refErr := reference.WithDigest(pbs.repositoryName, dgst)
++		if refErr == nil {
++			if pbs.ttl != nil {
++				refErr = pbs.scheduler.AddBlob(blobRef, *pbs.ttl)
++			} else {
++				refErr = pbs.scheduler.TouchBlob(blobRef)
++			}
++		}
++		if refErr != nil {
++			dcontext.GetLogger(ctx).WithError(refErr).Warn("shared blob mounted but scheduler update failed")
++		}
++		sharedBlobMounts.Inc(1)
++		return true, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	if writer != nil {
++		if cancelErr := writer.Cancel(ctx); cancelErr != nil {
++			dcontext.GetLogger(ctx).WithError(cancelErr).Warn("failed to cancel unsuccessful shared blob mount")
++		}
++	}
++	return false, nil
++}
++
+ // refreshSchedulerOnCacheHit re-arms the per-(repo,digest) scheduler entry
+ // after a successful cache hit so that hot blobs do not expire on their
+ // original TTL. Failures are logged and swallowed: the client response has
+diff --git a/registry/proxy/proxyblobstore_test.go b/registry/proxy/proxyblobstore_test.go
+index 1cdfd7e9..8a6af3cd 100644
+--- a/registry/proxy/proxyblobstore_test.go
++++ b/registry/proxy/proxyblobstore_test.go
+@@ -1,6 +1,7 @@
+ package proxy
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"io"
+ 	"math/rand"
+@@ -621,3 +622,102 @@ func TestProxyStoreServeBlobTouchesScheduler(t *testing.T) {
+ 		t.Fatalf("expiry callback fired %d times during repeated cache hits; touch did not refresh the timer", got)
+ 	}
+ }
++
++func TestProxyStoreCrossUpstreamBlobUsesSharedCAS(t *testing.T) {
++	ctx := context.Background()
++	localDriver := inmemory.New()
++	localRegistry, err := storage.NewRegistry(ctx, localDriver, storage.EnableDelete, storage.DisableDigestResumption)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sourceName, err := reference.WithName("team/image")
++	if err != nil {
++		t.Fatal(err)
++	}
++	targetName, err := reference.WithName("proxycache/mirror-two/team/image")
++	if err != nil {
++		t.Fatal(err)
++	}
++	sourceRepo, err := localRegistry.Repository(ctx, sourceName)
++	if err != nil {
++		t.Fatal(err)
++	}
++	targetRepo, err := localRegistry.Repository(ctx, targetName)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	payload := []byte("one immutable layer shared by registry mirrors")
++	localDesc, err := sourceRepo.Blobs(ctx).Put(ctx, "application/octet-stream", payload)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	remoteRegistry, err := storage.NewRegistry(ctx, inmemory.New())
++	if err != nil {
++		t.Fatal(err)
++	}
++	remoteRepo, err := remoteRegistry.Repository(ctx, sourceName)
++	if err != nil {
++		t.Fatal(err)
++	}
++	remoteDesc, err := remoteRepo.Blobs(ctx).Put(ctx, "application/octet-stream", payload)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if remoteDesc.Digest != localDesc.Digest {
++		t.Fatalf("test setup digests differ: %s != %s", remoteDesc.Digest, localDesc.Digest)
++	}
++	remoteStats := map[string]int{}
++	remoteStore := statsBlobStore{stats: remoteStats, blobs: remoteRepo.Blobs(ctx)}
++
++	s := scheduler.New(ctx, localDriver, "/shared-cas-scheduler.json")
++	s.DisableTTL()
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer s.Stop()
++	sourceRef, err := reference.WithDigest(sourceName, localDesc.Digest)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.TouchBlob(sourceRef); err != nil {
++		t.Fatal(err)
++	}
++
++	store := proxyBlobStore{
++		localStore:     targetRepo.Blobs(ctx),
++		remoteStore:    remoteStore,
++		scheduler:      s,
++		repositoryName: targetName,
++		authChallenger: &mockChallenger{},
++		lruEnabled:     true,
++	}
++	for i := 0; i < 2; i++ {
++		w := httptest.NewRecorder()
++		r := httptest.NewRequest(http.MethodGet, "/v2/team/image/blobs/"+localDesc.Digest.String(), nil)
++		if err := store.ServeBlob(ctx, w, r, localDesc.Digest); err != nil {
++			t.Fatal(err)
++		}
++		if got := w.Body.Bytes(); !bytes.Equal(got, payload) {
++			t.Fatalf("response payload = %q; want %q", got, payload)
++		}
++	}
++
++	if remoteStats["stat"] != 1 {
++		t.Fatalf("remote stat count = %d; want one authorization/source validation", remoteStats["stat"])
++	}
++	if remoteStats["open"] != 0 {
++		t.Fatalf("remote blob was downloaded %d times; want shared CAS hit", remoteStats["open"])
++	}
++	if _, err := targetRepo.Blobs(ctx).Stat(ctx, localDesc.Digest); err != nil {
++		t.Fatalf("target upstream namespace did not receive a blob link: %v", err)
++	}
++	targetRef, err := reference.WithDigest(targetName, localDesc.Digest)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !s.HasOtherReferencesToDigest(targetRef.String(), localDesc.Digest) {
++		t.Fatal("source reference disappeared after cross-upstream mount")
++	}
++}
+diff --git a/registry/proxy/proxymetrics.go b/registry/proxy/proxymetrics.go
+index ddd5d30c..857b8f86 100644
+--- a/registry/proxy/proxymetrics.go
++++ b/registry/proxy/proxymetrics.go
+@@ -18,13 +18,14 @@ var (
+ 	// pulledBytes is the size of total bytes pulled from the upstream for blob/manifest
+ 	pulledBytes = prometheus.ProxyNamespace.NewLabeledCounter("pulled_bytes", "The size of total bytes pulled from the upstream", "type")
+ 	// pushedBytes is the size of total bytes pushed to the client for blob/manifest
+-	pushedBytes     = prometheus.ProxyNamespace.NewLabeledCounter("pushed_bytes", "The size of total bytes pushed to the client", "type")
+-	diskUsageRatio  = prometheus.ProxyNamespace.NewGauge("cache_disk_usage_ratio", "Filesystem cache disk usage ratio", metrics.Unit(""))
+-	lruActive       = prometheus.ProxyNamespace.NewGauge("lru_active", "Whether a disk-watermark LRU cleanup cycle is active", metrics.Unit(""))
+-	lruHardPressure = prometheus.ProxyNamespace.NewGauge("lru_hard_pressure", "Whether cache writes are bypassed at the hard watermark", metrics.Unit(""))
+-	lruEvictions    = prometheus.ProxyNamespace.NewCounter("lru_evictions", "The number of repository blob references evicted by the disk-watermark LRU")
+-	lruErrors       = prometheus.ProxyNamespace.NewCounter("lru_errors", "The number of disk-watermark LRU errors")
+-	lruExhausted    = prometheus.ProxyNamespace.NewCounter("lru_exhausted", "The number of cleanup cycles with no eligible LRU candidate")
++	pushedBytes      = prometheus.ProxyNamespace.NewLabeledCounter("pushed_bytes", "The size of total bytes pushed to the client", "type")
++	diskUsageRatio   = prometheus.ProxyNamespace.NewGauge("cache_disk_usage_ratio", "Filesystem cache disk usage ratio", metrics.Unit(""))
++	lruActive        = prometheus.ProxyNamespace.NewGauge("lru_active", "Whether a disk-watermark LRU cleanup cycle is active", metrics.Unit(""))
++	lruHardPressure  = prometheus.ProxyNamespace.NewGauge("lru_hard_pressure", "Whether cache writes are bypassed at the hard watermark", metrics.Unit(""))
++	lruEvictions     = prometheus.ProxyNamespace.NewCounter("lru_evictions", "The number of repository blob references evicted by the disk-watermark LRU")
++	lruErrors        = prometheus.ProxyNamespace.NewCounter("lru_errors", "The number of disk-watermark LRU errors")
++	lruExhausted     = prometheus.ProxyNamespace.NewCounter("lru_exhausted", "The number of cleanup cycles with no eligible LRU candidate")
++	sharedBlobMounts = prometheus.ProxyNamespace.NewCounter("shared_blob_mounts", "The number of upstream-scoped repository links mounted from the shared blob CAS")
+ )
+ 
+ // Metrics is used to hold metric counters
+diff --git a/registry/proxy/proxyregistry.go b/registry/proxy/proxyregistry.go
+index fa8da40b..8fee6c1d 100644
+--- a/registry/proxy/proxyregistry.go
++++ b/registry/proxy/proxyregistry.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"path"
+@@ -34,20 +35,27 @@ type proxyingRegistry struct {
+ 	scheduler         *scheduler.TTLExpirationScheduler
+ 	ttl               *time.Duration
+ 	cacheWriteTimeout time.Duration
+-	remoteURL         url.URL
+-	authChallenger    authChallenger
+-	basicAuth         auth.CredentialStore
++	defaultUpstream   *proxyUpstream
++	upstreamsByHost   map[string]*proxyUpstream
++	strictHosts       bool
+ 	lru               *lruController
+ }
+ 
++// proxyUpstream contains the source-specific parts of a pull-through cache.
++// namespace is applied only to local repository metadata. Distribution's blob
++// payload store remains global and content-addressed across all upstreams.
++type proxyUpstream struct {
++	name           string
++	namespace      string
++	remoteURL      url.URL
++	authChallenger authChallenger
++	basicAuth      auth.CredentialStore
++}
++
+ // NewRegistryPullThroughCache creates a registry acting as a pull through cache
+ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy) (distribution.Namespace, error) {
+-	remoteURL, err := url.Parse(config.RemoteURL)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+ 	v := storage.NewVacuum(ctx, driver)
++	var err error
+ 
+ 	var s *scheduler.TTLExpirationScheduler
+ 	var ttl *time.Duration
+@@ -127,15 +135,7 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 		lru.Start()
+ 	}
+ 
+-	cs, b, err := func() (auth.CredentialStore, auth.CredentialStore, error) {
+-		switch {
+-		case config.Exec != nil:
+-			cs, err := configureExecAuth(*config.Exec)
+-			return cs, cs, err
+-		default:
+-			return configureAuth(config.Username, config.Password, config.RemoteURL)
+-		}
+-	}()
++	defaultUpstream, err := newProxyUpstream("default", config.Namespace, config.RemoteURL, config.Username, config.Password, config.Exec)
+ 	if err != nil {
+ 		if lru != nil {
+ 			lru.Stop()
+@@ -146,19 +146,113 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 		return nil, err
+ 	}
+ 
++	upstreamsByHost := make(map[string]*proxyUpstream)
++	addHosts := func(hosts []string, upstream *proxyUpstream) error {
++		for _, rawHost := range hosts {
++			host := normalizeProxyHost(rawHost)
++			if host == "" {
++				return fmt.Errorf("proxy upstream %q contains an empty host", upstream.name)
++			}
++			if existing, ok := upstreamsByHost[host]; ok {
++				return fmt.Errorf("proxy host %q is assigned to both %q and %q", host, existing.name, upstream.name)
++			}
++			upstreamsByHost[host] = upstream
++		}
++		return nil
++	}
++	if err := addHosts(config.Hosts, defaultUpstream); err != nil {
++		closeProxyCache(lru, s)
++		return nil, err
++	}
++	seenNamespaces := map[string]string{}
++	if config.Namespace != "" {
++		seenNamespaces[config.Namespace] = "default"
++	}
++	for _, upstreamConfig := range config.Upstreams {
++		if upstreamConfig.Name == "" {
++			closeProxyCache(lru, s)
++			return nil, errors.New("proxy upstream name is required")
++		}
++		if upstreamConfig.Namespace == "" {
++			closeProxyCache(lru, s)
++			return nil, fmt.Errorf("proxy upstream %q namespace is required", upstreamConfig.Name)
++		}
++		if previous, ok := seenNamespaces[upstreamConfig.Namespace]; ok {
++			closeProxyCache(lru, s)
++			return nil, fmt.Errorf("proxy namespace %q is shared by upstreams %q and %q", upstreamConfig.Namespace, previous, upstreamConfig.Name)
++		}
++		upstream, upstreamErr := newProxyUpstream(upstreamConfig.Name, upstreamConfig.Namespace, upstreamConfig.RemoteURL, upstreamConfig.Username, upstreamConfig.Password, upstreamConfig.Exec)
++		if upstreamErr != nil {
++			closeProxyCache(lru, s)
++			return nil, upstreamErr
++		}
++		if len(upstreamConfig.Hosts) == 0 {
++			closeProxyCache(lru, s)
++			return nil, fmt.Errorf("proxy upstream %q requires at least one host", upstreamConfig.Name)
++		}
++		if err := addHosts(upstreamConfig.Hosts, upstream); err != nil {
++			closeProxyCache(lru, s)
++			return nil, err
++		}
++		seenNamespaces[upstreamConfig.Namespace] = upstreamConfig.Name
++	}
++
+ 	return &proxyingRegistry{
+ 		embedded:          registry,
+ 		scheduler:         s,
+ 		ttl:               ttl,
+ 		cacheWriteTimeout: cacheWriteTimeout,
+-		remoteURL:         *remoteURL,
++		defaultUpstream:   defaultUpstream,
++		upstreamsByHost:   upstreamsByHost,
++		strictHosts:       config.StrictHosts,
++		lru:               lru,
++	}, nil
++}
++
++func closeProxyCache(lru *lruController, s *scheduler.TTLExpirationScheduler) {
++	if lru != nil {
++		lru.Stop()
++	}
++	if s != nil {
++		_ = s.Stop()
++	}
++}
++
++func newProxyUpstream(name, namespace, remoteURLString, username, password string, execConfig *configuration.ExecConfig) (*proxyUpstream, error) {
++	remoteURL, err := url.Parse(remoteURLString)
++	if err != nil {
++		return nil, fmt.Errorf("proxy upstream %q remote URL: %w", name, err)
++	}
++	if remoteURL.Scheme == "" || remoteURL.Host == "" {
++		return nil, fmt.Errorf("proxy upstream %q remote URL must include scheme and host", name)
++	}
++	if namespace != "" {
++		if _, err := reference.WithName(path.Join(namespace, "validation")); err != nil {
++			return nil, fmt.Errorf("proxy upstream %q namespace %q: %w", name, namespace, err)
++		}
++	}
++
++	cs, basic, err := func() (auth.CredentialStore, auth.CredentialStore, error) {
++		if execConfig != nil {
++			store, execErr := configureExecAuth(*execConfig)
++			return store, store, execErr
++		}
++		return configureAuth(username, password, remoteURLString)
++	}()
++	if err != nil {
++		return nil, fmt.Errorf("proxy upstream %q authentication: %w", name, err)
++	}
++
++	return &proxyUpstream{
++		name:      name,
++		namespace: namespace,
++		remoteURL: *remoteURL,
+ 		authChallenger: &remoteAuthChallenger{
+ 			remoteURL: *remoteURL,
+ 			cm:        challenge.NewSimpleManager(),
+ 			cs:        cs,
+ 		},
+-		basicAuth: b,
+-		lru:       lru,
++		basicAuth: basic,
+ 	}, nil
+ }
+ 
+@@ -166,12 +260,44 @@ func (pr *proxyingRegistry) Scope() distribution.Scope {
+ 	return distribution.GlobalScope
+ }
+ 
++func normalizeProxyHost(raw string) string {
++	host := strings.TrimSpace(strings.ToLower(raw))
++	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
++		host = parsedHost
++	}
++	return strings.TrimSuffix(host, ".")
++}
++
++func (pr *proxyingRegistry) upstreamForRequest(ctx context.Context, repositoryName string) (*proxyUpstream, error) {
++	host, _ := ctx.Value("http.request.host").(string)
++	host = normalizeProxyHost(host)
++	if upstream, ok := pr.upstreamsByHost[host]; ok {
++		return upstream, nil
++	}
++	if pr.strictHosts {
++		dcontext.GetLogger(ctx).Warnf("proxy request host %q has no configured upstream", host)
++		return nil, distribution.ErrRepositoryUnknown{Name: repositoryName}
++	}
++	return pr.defaultUpstream, nil
++}
++
++func (upstream *proxyUpstream) localRepositoryName(remoteName reference.Named) (reference.Named, error) {
++	if upstream.namespace == "" {
++		return remoteName, nil
++	}
++	return reference.WithName(path.Join(upstream.namespace, remoteName.Name()))
++}
++
+ func (pr *proxyingRegistry) Repositories(ctx context.Context, repos []string, last string) (n int, err error) {
+ 	return pr.embedded.Repositories(ctx, repos, last)
+ }
+ 
+ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
+-	c := pr.authChallenger
++	upstream, err := pr.upstreamForRequest(ctx, name.Name())
++	if err != nil {
++		return nil, err
++	}
++	c := upstream.authChallenger
+ 
+ 	tkopts := auth.TokenHandlerOptions{
+ 		Transport:   http.DefaultTransport,
+@@ -188,9 +314,13 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
+ 	tr := transport.NewTransport(http.DefaultTransport,
+ 		auth.NewAuthorizer(c.challengeManager(),
+ 			auth.NewTokenHandlerWithOptions(tkopts),
+-			auth.NewBasicHandler(pr.basicAuth)))
++			auth.NewBasicHandler(upstream.basicAuth)))
+ 
+-	localRepo, err := pr.embedded.Repository(ctx, name)
++	localName, err := upstream.localRepositoryName(name)
++	if err != nil {
++		return nil, err
++	}
++	localRepo, err := pr.embedded.Repository(ctx, localName)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -199,7 +329,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
+ 		return nil, err
+ 	}
+ 
+-	remoteRepo, err := client.NewRepository(name, pr.remoteURL.String(), tr)
++	remoteRepo, err := client.NewRepository(name, upstream.remoteURL.String(), tr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -222,24 +352,24 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
+ 			cacheWriteTimeout: pr.cacheWriteTimeout,
+ 			cacheWriteAllowed: cacheWriteAllowed,
+ 			lruEnabled:        pr.lru != nil,
+-			repositoryName:    name,
+-			authChallenger:    pr.authChallenger,
++			repositoryName:    localName,
++			authChallenger:    upstream.authChallenger,
+ 		},
+ 		manifests: &proxyManifestStore{
+-			repositoryName:    name,
++			repositoryName:    localName,
+ 			localManifests:    localManifests, // Options?
+ 			remoteManifests:   remoteManifests,
+ 			ctx:               ctx,
+ 			scheduler:         pr.scheduler,
+ 			ttl:               pr.ttl,
+-			authChallenger:    pr.authChallenger,
++			authChallenger:    upstream.authChallenger,
+ 			cacheWriteAllowed: cacheWriteAllowed,
+ 		},
+ 		name: name,
+ 		tags: &proxyTagService{
+ 			localTags:      localRepo.Tags(ctx),
+ 			remoteTags:     remoteRepo.Tags(ctx),
+-			authChallenger: pr.authChallenger,
++			authChallenger: upstream.authChallenger,
+ 		},
+ 	}, nil
+ }
+diff --git a/registry/proxy/proxyregistry_test.go b/registry/proxy/proxyregistry_test.go
+index 08a5f3fd..73502c6c 100644
+--- a/registry/proxy/proxyregistry_test.go
++++ b/registry/proxy/proxyregistry_test.go
+@@ -28,6 +28,48 @@ func TestProxyingRegistryCloseWithoutScheduler(t *testing.T) {
+ 	}
+ }
+ 
++func TestProxyUpstreamRoutingAndLocalNamespace(t *testing.T) {
++	primary := &proxyUpstream{name: "mirror-a"}
++	secondary := &proxyUpstream{name: "mirror-two", namespace: "proxycache/mirror-two"}
++	pr := &proxyingRegistry{
++		defaultUpstream: primary,
++		upstreamsByHost: map[string]*proxyUpstream{
++			"registry-mirror-a.package-mirror.svc.cluster.local":   primary,
++			"registry-mirror-two.package-mirror.svc.cluster.local": secondary,
++		},
++		strictHosts: true,
++	}
++
++	ctx := context.WithValue(context.Background(), "http.request.host", "REGISTRY-MIRROR-TWO.package-mirror.svc.cluster.local:80")
++	got, err := pr.upstreamForRequest(ctx, "team/image")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got != secondary {
++		t.Fatalf("selected upstream = %q; want %q", got.name, secondary.name)
++	}
++
++	remoteName, err := reference.WithName("team/image")
++	if err != nil {
++		t.Fatal(err)
++	}
++	localName, err := got.localRepositoryName(remoteName)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if localName.Name() != "proxycache/mirror-two/team/image" {
++		t.Fatalf("local repository = %q", localName.Name())
++	}
++	if remoteName.Name() != "team/image" {
++		t.Fatalf("remote repository was modified: %q", remoteName.Name())
++	}
++
++	unknownCtx := context.WithValue(context.Background(), "http.request.host", "unconfigured.package-mirror.svc")
++	if _, err := pr.upstreamForRequest(unknownCtx, remoteName.Name()); err == nil {
++		t.Fatal("strict host routing accepted an unconfigured mirror host")
++	}
++}
++
+ func mkDigest(t *testing.T, seed int) digest.Digest {
+ 	t.Helper()
+ 	return digest.Digest("sha256:" + fmt.Sprintf("%064d", seed))
+diff --git a/registry/proxy/scheduler/scheduler.go b/registry/proxy/scheduler/scheduler.go
+index 6802e2c2..cc41d74b 100644
+--- a/registry/proxy/scheduler/scheduler.go
++++ b/registry/proxy/scheduler/scheduler.go
+@@ -330,6 +330,29 @@ func (ttles *TTLExpirationScheduler) HasOtherReferencesToDigest(excludeKey strin
+ 	return ttles.hasOtherRefsLocked(excludeKey, dgst)
+ }
+ 
++// AnyBlobReference returns one repository-scoped blob reference for dgst.
++// Pull-through caches use it to cross-mount an already cached global blob into
++// another upstream's isolated repository namespace without downloading the
++// same immutable bytes again.
++func (ttles *TTLExpirationScheduler) AnyBlobReference(dgst digest.Digest) (reference.Canonical, bool) {
++	ttles.Lock()
++	defer ttles.Unlock()
++	for key, entry := range ttles.entries {
++		if entry.EntryType != entryTypeBlob {
++			continue
++		}
++		ref, err := reference.Parse(key)
++		if err != nil {
++			continue
++		}
++		canonical, ok := ref.(reference.Canonical)
++		if ok && canonical.Digest() == dgst {
++			return canonical, true
++		}
++	}
++	return nil, false
++}
++
+ // ClaimVacuum atomically removes the entry keyed by selfKey and reports
+ // whether the caller may safely vacuum the shared blob for dgst (true
+ // means no other scheduled entry references the digest). The eviction
+diff --git a/registry/proxy/scheduler/scheduler_test.go b/registry/proxy/scheduler/scheduler_test.go
+index 3bd484c8..e81e7aef 100644
+--- a/registry/proxy/scheduler/scheduler_test.go
++++ b/registry/proxy/scheduler/scheduler_test.go
+@@ -1,6 +1,7 @@
+ package scheduler
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -561,3 +562,37 @@ func TestLRUOldestCandidateRefreshAndValidation(t *testing.T) {
+ 		t.Fatal("candidate must be invalid after a concurrent cache hit")
+ 	}
+ }
++
++func TestAnyBlobReferenceFindsOnlyBlobEntries(t *testing.T) {
++	ctx := context.Background()
++	s := New(ctx, inmemory.New(), "/shared-cas-reference-test.json")
++	s.DisableTTL()
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer s.Stop()
++
++	dgst := digest.FromString("shared-layer")
++	named, err := reference.WithName("proxycache/mirror-two/team/image")
++	if err != nil {
++		t.Fatal(err)
++	}
++	canonical, err := reference.WithDigest(named, dgst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.TouchBlob(canonical); err != nil {
++		t.Fatal(err)
++	}
++
++	got, ok := s.AnyBlobReference(dgst)
++	if !ok {
++		t.Fatal("shared blob reference was not found")
++	}
++	if got.String() != canonical.String() {
++		t.Fatalf("reference = %q; want %q", got, canonical)
++	}
++	if _, ok := s.AnyBlobReference(digest.FromString("missing")); ok {
++		t.Fatal("unexpected reference for missing digest")
++	}
++}

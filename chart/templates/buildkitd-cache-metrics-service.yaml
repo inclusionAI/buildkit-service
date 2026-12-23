@@ -1,4 +1,4 @@
-{{- if and .Values.buildkit.enabled .Values.buildkitdCacheMetrics.enabled }}
+{{- if and (and .Values.buildkit.enabled (ne .Values.deployment.exposeServices false)) .Values.buildkitdCacheMetrics.enabled }}
 apiVersion: v1
 kind: Service
 metadata:

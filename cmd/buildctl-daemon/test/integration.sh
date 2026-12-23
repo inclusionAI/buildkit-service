@@ -14,7 +14,7 @@ NETWORK="${RUN_ID}-net"
 REGISTRY_A="${RUN_ID}-registry-a"
 REGISTRY_B="${RUN_ID}-registry-b"
 BUILDKIT="${RUN_ID}-buildkit"
-BUILDKIT_IMAGE="${BUILDCTL_DAEMON_INTEGRATION_BUILDKIT_IMAGE:-moby/buildkit:v0.22.0}"
+BUILDKIT_IMAGE="${BUILDCTL_DAEMON_INTEGRATION_BUILDKIT_IMAGE:-moby/buildkit:v0.35.2}"
 DAEMON_PORT="${BUILDCTL_DAEMON_INTEGRATION_PORT:-18080}"
 DAEMON_PID=""
 
@@ -112,7 +112,7 @@ printf 'buildctl-daemon-integration\n' >"${TMP_DIR}/context/payload.txt"
 	zip -q "${TMP_DIR}/source.zip" Dockerfile payload.txt
 )
 
-MODES_JSON='{"default_mode":{"concurrency":1,"routingEnabled":false},"production_mode":{"concurrency":1,"routingEnabled":true}}'
+MODES_JSON='{"default_mode":{"concurrency":1,"routingEnabled":false},"routed":{"concurrency":1,"schedulingPolicy":"base_image","routingEnabled":true}}'
 TARGETS_JSON=$(jq -cn --arg a "${REGISTRY_A}:5000" --arg b "${REGISTRY_B}:5000" '[$a,$b]')
 
 cd "${REPO_ROOT}"
@@ -123,7 +123,7 @@ env GOCACHE="${TMP_DIR}/go-cache" go build -o "${TMP_DIR}/buildctl-daemon" ./cmd
 	--work-dir "${TMP_DIR}/daemon" \
 	--default-mode default_mode \
 	--modes-json "${MODES_JSON}" \
-	--routing-targets-json "${TARGETS_JSON}" \
+	--acr-routing-targets-json "${TARGETS_JSON}" \
 	>"${TMP_DIR}/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
@@ -152,12 +152,12 @@ PRODUCTION_RESPONSE=$(curl -fsS -X POST \
 	-F "file=@${TMP_DIR}/source.zip" \
 	-F "image=logical.invalid/buildctl-integration/production:${RUN_ID}" \
 	-F image_type=oci \
-	-F mode=production_mode \
+	-F mode=routed \
 	-F sync=true \
 	-F retry-interval=0 \
 	"http://127.0.0.1:${DAEMON_PORT}/v1/builds")
 
-jq -e '.status == "succeeded" and .mode == "production_mode" and .routed_target != .image' \
+jq -e '.status == "succeeded" and .mode == "routed" and .routed_target != .image' \
 	<<<"${PRODUCTION_RESPONSE}" >/dev/null
 ROUTED_TARGET=$(jq -r '.routed_target' <<<"${PRODUCTION_RESPONSE}")
 ROUTED_HOST=${ROUTED_TARGET%%/*}
@@ -182,13 +182,13 @@ BOTH_RESPONSE=$(curl -fsS -X POST \
 	-F "file=@${TMP_DIR}/source.zip" \
 	-F "image=logical.invalid/buildctl-integration/both:${RUN_ID}" \
 	-F image_type=both \
-	-F mode=production_mode \
+	-F mode=routed \
 	-F sync=true \
 	-F retry=0 \
 	-F retry-interval=0 \
 	"http://127.0.0.1:${DAEMON_PORT}/v1/builds")
 
-jq -e '.mode == "production_mode" and .image_type == "both" and .routed_target != .image' \
+jq -e '.mode == "routed" and .image_type == "both" and .routed_target != .image' \
 	<<<"${BOTH_RESPONSE}" >/dev/null
 BOTH_STATUS=$(jq -r '.status' <<<"${BOTH_RESPONSE}")
 BOTH_ERROR=$(jq -r '.error // ""' <<<"${BOTH_RESPONSE}")
@@ -228,7 +228,7 @@ if [[ "${BOTH_STATUS}" == "succeeded" ]]; then
 		-H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
 		"http://127.0.0.1:${BOTH_ROUTED_PORT}/v2/${BOTH_REPOSITORY}/manifests/${BOTH_TAG}_nydus_v3"
 	BOTH_VALIDATION="full OCI and Nydus manifest validation"
-elif [[ "${BUILDKIT_IMAGE}" == "moby/buildkit:v0.22.0" && "${BOTH_ERROR}" == *"unsupported compression type nydus"* ]]; then
+elif [[ "${BUILDKIT_IMAGE}" == "moby/buildkit:v0.35.2" && "${BOTH_ERROR}" == *"unsupported compression type nydus"* ]]; then
 	BOTH_VALIDATION="OCI and pinned-FROM orchestration validation; vanilla BuildKit has no Nydus exporter"
 else
 	echo "both build failed unexpectedly with BuildKit image ${BUILDKIT_IMAGE}: ${BOTH_ERROR}" >&2

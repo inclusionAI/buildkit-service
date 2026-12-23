@@ -12,7 +12,9 @@ metadata:
     {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
     app.kubernetes.io/component: git
 spec:
-  replicas: {{ .Values.packageMirror.git.replicaCount | default .Values.packageMirror.deployment.replicaCount }}
+  {{- if or .Values.packageMirror.git.hashSharding.enabled (not .Values.packageMirror.git.autoscaling.enabled) }}
+  replicas: {{ if .Values.packageMirror.git.hashSharding.enabled }}{{ .Values.packageMirror.git.hashSharding.legacyReplicaCount }}{{ else }}{{ .Values.packageMirror.git.replicaCount | default .Values.packageMirror.deployment.replicaCount }}{{ end }}
+  {{- end }}
   strategy:
     {{- toYaml .Values.packageMirror.deployment.strategy | nindent 4 }}
   selector:

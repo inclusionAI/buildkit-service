@@ -1,0 +1,44 @@
+# Small distributed installation. Use a dedicated namespace and database.
+# Set durableExecution.daemonImage and durableExecution.filestoreImage
+# to the service image. The default StorageClass must support RWO.
+buildctlDaemon:
+  enabled: false
+deployment:
+  exposeServices: false
+  selectorLabels:
+    buildkit-worker: durable
+metricsAggregator:
+  enabled: false
+buildkitdCacheMetrics:
+  enabled: false
+durableExecution:
+  enabled: true
+  secretName: ""  # Required at install time. See docs/deployment.md for the Secret keys.
+  poolConcurrency: 2
+  entry:
+    replicas: 2
+    uploadConcurrency: 2
+    resources:
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 512Mi}
+      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 2Gi}
+  executor:
+    replicas: 1
+    concurrency: 2
+    inputBudgetBytes: "1073741824"
+    workerDiscovery:
+      enabled: true
+      labelSelector: buildkit-worker=durable
+      workerConcurrency: 2
+      nodeConcurrency: 2
+    resources:
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 1Gi}
+      limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 3Gi}
+  filestore:
+    size: 4Gi
+    maxConcurrent: 2
+    maxObjectBytes: "134217728"
+    inflightBytes: "268435456"
+    shards: [{id: a}]
+    resources:
+      requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi}
+      limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 512Mi}

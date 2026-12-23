@@ -1,4 +1,5 @@
 {{- if and .Values.packageMirror.enabled .Values.packageMirror.maven.enabled }}
+{{- $maven := .Values.packageMirror.maven -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,6 +9,184 @@ metadata:
     {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
     app.kubernetes.io/component: maven
 data:
-  configuration.shared.json: |
-    {{- include "buildkit-service.packageMirror.mavenSharedConfiguration" . | nindent 4 }}
+  nginx.conf.tpl: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+      sendfile on;
+      tcp_nopush on;
+      keepalive_timeout 65;
+
+      log_format maven_cache '$remote_addr [$time_local] "$request" $status $body_bytes_sent '
+        'cache=$upstream_cache_status request_time=$request_time upstream_time=$upstream_response_time';
+      access_log /dev/stdout maven_cache;
+
+      proxy_cache_path /var/cache/nginx/maven/cache
+        levels=1:2
+        keys_zone=maven:{{ $maven.cache.keysZoneSize }}
+        max_size=__CACHE_MAX_MIB__m
+        inactive={{ $maven.cache.inactive }}
+        manager_files={{ $maven.cache.managerFiles }}
+        manager_sleep={{ $maven.cache.managerSleep }}
+        manager_threshold={{ $maven.cache.managerThreshold }}
+        loader_files={{ $maven.cache.loaderFiles }}
+        loader_sleep={{ $maven.cache.loaderSleep }}
+        loader_threshold={{ $maven.cache.loaderThreshold }}
+        use_temp_path=off;
+      proxy_temp_path /var/cache/nginx/maven/tmp;
+      client_body_temp_path /tmp/client_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp;
+      uwsgi_temp_path /tmp/uwsgi_temp;
+      scgi_temp_path /tmp/scgi_temp;
+
+      server {
+        listen {{ $maven.port }};
+        server_name _;
+
+        location = /healthz {
+          access_log off;
+          default_type text/plain;
+          return 200 'ok\n';
+        }
+
+        location = /nginx_status {
+          access_log off;
+          stub_status;
+          allow 127.0.0.1;
+          deny all;
+        }
+
+        # Maven metadata changes over time, unlike released POM/JAR files.
+        # Keep its cache window short while retaining stale data during a
+        # temporary Maven Central outage.
+        location ~* /maven-metadata\.xml(?:\.(?:md5|sha1|sha256|sha512))?$ {
+          limit_except GET HEAD { deny all; }
+          rewrite ^/(.*)$ {{ trimSuffix "/" $maven.upstream.path }}/$1 break;
+          include /etc/maven-mirror/proxy-common.conf;
+          proxy_cache_valid 200 206 {{ $maven.cache.metadataTtl }};
+          proxy_cache_valid 301 302 1h;
+          proxy_cache_valid 404 {{ $maven.cache.negativeTtl }};
+        }
+
+        # Released Maven artifacts are immutable, so a long TTL avoids repeated
+        # upstream traffic. NGINX still evicts cold entries by LRU at max_size.
+        location / {
+          limit_except GET HEAD { deny all; }
+          rewrite ^/(.*)$ {{ trimSuffix "/" $maven.upstream.path }}/$1 break;
+          include /etc/maven-mirror/proxy-common.conf;
+          proxy_cache_valid 200 206 {{ $maven.cache.artifactTtl }};
+          proxy_cache_valid 301 302 1h;
+          proxy_cache_valid 404 {{ $maven.cache.negativeTtl }};
+        }
+      }
+    }
+
+  proxy-common.conf: |
+    proxy_pass {{ $maven.upstream.scheme }}://{{ $maven.upstream.host }};
+    proxy_http_version 1.1;
+    proxy_set_header Host {{ $maven.upstream.host }};
+    proxy_set_header Connection "";
+    proxy_set_header Authorization "";
+    proxy_ssl_server_name on;
+    proxy_ssl_name {{ $maven.upstream.host }};
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 120s;
+    proxy_read_timeout 120s;
+    proxy_force_ranges on;
+
+    proxy_cache maven;
+    proxy_cache_methods GET HEAD;
+    # GET and HEAD deliberately share one entry; proxy_cache_convert_head is on
+    # by default, so health probes and Maven existence checks warm normal reads.
+    proxy_cache_key "$scheme|$proxy_host|$uri|$is_args$args";
+    proxy_cache_lock on;
+    proxy_cache_lock_timeout {{ $maven.cache.lockTimeout }};
+    proxy_cache_lock_age {{ $maven.cache.lockAge }};
+    proxy_cache_background_update on;
+    proxy_cache_revalidate on;
+    proxy_cache_use_stale error timeout invalid_header updating http_500 http_502 http_503 http_504;
+    proxy_ignore_headers Expires Cache-Control Set-Cookie;
+    proxy_hide_header Set-Cookie;
+    add_header X-Maven-Mirror-Cache $upstream_cache_status always;
+
+  run.sh: |
+    #!/bin/sh
+    set -eu
+
+    cache_dir=/var/cache/nginx/maven
+    template=/etc/maven-mirror/nginx.conf.tpl
+    active=/tmp/nginx.conf
+    ratio=${CACHE_HIGH_WATERMARK_RATIO:-0.85}
+    interval=${CAPACITY_CHECK_INTERVAL_SECONDS:-60}
+    last_capacity_kib=0
+
+    if ! awk -v value="$ratio" 'BEGIN { exit !(value > 0 && value < 1) }'; then
+      echo "invalid CACHE_HIGH_WATERMARK_RATIO: $ratio" >&2
+      exit 2
+    fi
+
+    mkdir -p "$cache_dir/cache" "$cache_dir/tmp"
+
+    render_config() {
+      candidate=$1
+      capacity_kib=$(df -Pk "$cache_dir" | awk 'NR == 2 { print $2 }')
+      if [ -z "$capacity_kib" ] || [ "$capacity_kib" -le 0 ]; then
+        echo "cannot determine cache filesystem capacity" >&2
+        return 1
+      fi
+      max_mib=$(awk -v kib="$capacity_kib" -v value="$ratio" \
+        'BEGIN { result = int(kib * value / 1024); if (result < 64) result = 64; print result }')
+      sed "s/__CACHE_MAX_MIB__/$max_mib/g" "$template" > "$candidate"
+      nginx -t -c "$candidate"
+      last_capacity_kib=$capacity_kib
+    }
+
+    render_config "$active"
+
+    nginx -c "$active" -g 'daemon off;' &
+    nginx_pid=$!
+
+    watch_capacity() {
+      while sleep "$interval"; do
+        capacity_kib=$(df -Pk "$cache_dir" | awk 'NR == 2 { print $2 }')
+        if [ -n "$capacity_kib" ] && [ "$capacity_kib" != "$last_capacity_kib" ]; then
+          candidate=/tmp/nginx.conf.next
+          if render_config "$candidate"; then
+            mv "$candidate" "$active"
+            nginx -s reload -c "$active"
+            echo "maven cache capacity changed: ${capacity_kib}KiB; nginx reloaded"
+          else
+            rm -f "$candidate"
+          fi
+        fi
+      done
+    }
+
+    watch_capacity &
+    watcher_pid=$!
+
+    terminate() {
+      kill -TERM "$nginx_pid" 2>/dev/null || true
+      wait "$nginx_pid" 2>/dev/null || true
+    }
+    trap terminate INT TERM
+
+    set +e
+    wait "$nginx_pid"
+    status=$?
+    set -e
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+    exit "$status"
+
+  dir-size-exporter.py: |
+{{ include "buildkit-service.dirSizeExporterScript" . | indent 4 }}
 {{- end }}

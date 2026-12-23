@@ -1,7 +1,6 @@
 {{- if .Values.packageMirror.enabled }}
 {{- $cacheSize := toString .Values.packageMirror.pip.env.cacheSize -}}
 {{- $topologySpread := .Values.packageMirror.topologySpread | default dict -}}
-{{- $podAnnotations := mergeOverwrite (deepCopy (.Values.packageMirror.podAnnotations | default dict)) (.Values.packageMirror.deployment.podAnnotations | default dict) -}}
 {{- if not (regexMatch "^[0-9]+$" $cacheSize) -}}
 {{- fail "Values.pip.env.cacheSize must be an integer number of bytes, for example 53687091200" -}}
 {{- end }}
@@ -37,7 +36,7 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/package-mirror-configmap.yaml") . | sha256sum }}
-        {{- with $podAnnotations }}
+        {{- with .Values.packageMirror.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -64,7 +63,9 @@ spec:
             - '%(h)s "%(r)s" %(s)s %(b)s %(M)dms'
             - --logger-class
             - proxpi.server._GunicornLogger
-            - proxpi.server:app
+            - --chdir
+            - /etc/package-mirror
+            - proxpi_metrics_app:app
             - --bind
             - {{ printf "0.0.0.0:%d" (int .Values.packageMirror.pip.port) | quote }}
             - --threads
@@ -127,17 +128,6 @@ spec:
             timeoutSeconds: {{ .Values.packageMirror.pip.readinessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.packageMirror.pip.readinessProbe.failureThreshold }}
             successThreshold: {{ .Values.packageMirror.pip.readinessProbe.successThreshold }}
-          {{- if .Values.packageMirror.pip.startupProbe.enabled }}
-          startupProbe:
-            httpGet:
-              path: {{ .Values.packageMirror.pip.startupProbe.path }}
-              port: {{ .Values.packageMirror.pip.portName }}
-            initialDelaySeconds: {{ .Values.packageMirror.pip.startupProbe.initialDelaySeconds }}
-            periodSeconds: {{ .Values.packageMirror.pip.startupProbe.periodSeconds }}
-            timeoutSeconds: {{ .Values.packageMirror.pip.startupProbe.timeoutSeconds }}
-            failureThreshold: {{ .Values.packageMirror.pip.startupProbe.failureThreshold }}
-            successThreshold: {{ .Values.packageMirror.pip.startupProbe.successThreshold }}
-          {{- end }}
           resources:
             {{- toYaml (default .Values.packageMirror.resources .Values.packageMirror.pip.resources) | nindent 12 }}
           volumeMounts:
@@ -149,13 +139,21 @@ spec:
             - name: {{ include "buildkit-service.packageMirror.pipCacheVolumeName" . }}
               mountPath: /var/cache/proxpi
             {{- end }}
+            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
+              mountPath: /etc/package-mirror/proxpi_metrics_app.py
+              subPath: proxpi_metrics_app.py
         # ----------------------------------------------------------------- npm
         - name: npm
           image: {{ printf "%s:%s" .Values.packageMirror.npm.image.repository .Values.packageMirror.npm.image.tag }}
           imagePullPolicy: {{ .Values.packageMirror.npm.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.packageMirror.securityContext | nindent 12 }}
+          command:
+            - node
+            - /etc/package-mirror/npm-metrics-wrapper.js
           env:
+            - name: NPM_METRICS_PORT
+              value: {{ .Values.packageMirror.npm.metricsPort | quote }}
             {{- with .Values.packageMirror.npm.env.nodeOptions }}
             - name: NODE_OPTIONS
               value: {{ . | quote }}
@@ -163,6 +161,9 @@ spec:
           ports:
             - name: {{ .Values.packageMirror.npm.portName }}
               containerPort: {{ .Values.packageMirror.npm.port }}
+              protocol: {{ .Values.packageMirror.npm.protocol }}
+            - name: npm-metrics
+              containerPort: {{ .Values.packageMirror.npm.metricsPort }}
               protocol: {{ .Values.packageMirror.npm.protocol }}
           livenessProbe:
             httpGet:
@@ -182,17 +183,6 @@ spec:
             timeoutSeconds: {{ .Values.packageMirror.npm.readinessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.packageMirror.npm.readinessProbe.failureThreshold }}
             successThreshold: {{ .Values.packageMirror.npm.readinessProbe.successThreshold }}
-          {{- if .Values.packageMirror.npm.startupProbe.enabled }}
-          startupProbe:
-            httpGet:
-              path: {{ .Values.packageMirror.npm.startupProbe.path }}
-              port: {{ .Values.packageMirror.npm.portName }}
-            initialDelaySeconds: {{ .Values.packageMirror.npm.startupProbe.initialDelaySeconds }}
-            periodSeconds: {{ .Values.packageMirror.npm.startupProbe.periodSeconds }}
-            timeoutSeconds: {{ .Values.packageMirror.npm.startupProbe.timeoutSeconds }}
-            failureThreshold: {{ .Values.packageMirror.npm.startupProbe.failureThreshold }}
-            successThreshold: {{ .Values.packageMirror.npm.startupProbe.successThreshold }}
-          {{- end }}
           resources:
             {{- toYaml (default .Values.packageMirror.resources .Values.packageMirror.npm.resources) | nindent 12 }}
           volumeMounts:
@@ -207,7 +197,37 @@ spec:
             - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
               mountPath: /verdaccio/conf/config.yaml
               subPath: verdaccio-config.yaml
+            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
+              mountPath: /etc/package-mirror/npm-metrics-wrapper.js
+              subPath: npm-metrics-wrapper.js
         # ------------------------------------------------------------- apt+yum
+        {{- $p0 := default dict .Values.packageMirror.p0 }}
+        {{- if $p0.aptOriginRetry }}
+        - name: apt-origin
+          image: {{ printf "%s:%s" .Values.packageMirror.metrics.image.repository .Values.packageMirror.metrics.image.tag }}
+          imagePullPolicy: {{ .Values.packageMirror.metrics.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.packageMirror.securityContext | nindent 12 }}
+          command: ["python3", "-B", "-u", "/etc/package-mirror/apt-origin.py"]
+          env:
+            - name: APT_PRIMARY
+              value: {{ .Values.packageMirror.aptYum.env.aptMirror | quote }}
+            - name: APT_BACKUPS
+              value: {{ $p0.aptBackups | toJson | quote }}
+          readinessProbe:
+            exec:
+              command: ["python3", "-c", "import socket; socket.create_connection(('127.0.0.1',18081),2).close()"]
+            timeoutSeconds: 4
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "2", memory: 512Mi}
+          volumeMounts:
+            - name: {{ include "buildkit-service.packageMirror.configVolumeName" . }}
+              mountPath: /etc/package-mirror/apt-origin.py
+              subPath: apt-origin.py
+              readOnly: true
+        {{- end }}
         - name: apt-yum
           image: {{ printf "%s:%s" .Values.packageMirror.aptYum.image.repository .Values.packageMirror.aptYum.image.tag }}
           imagePullPolicy: {{ .Values.packageMirror.aptYum.image.pullPolicy }}
@@ -238,17 +258,6 @@ spec:
             timeoutSeconds: {{ .Values.packageMirror.aptYum.readinessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.packageMirror.aptYum.readinessProbe.failureThreshold }}
             successThreshold: {{ .Values.packageMirror.aptYum.readinessProbe.successThreshold }}
-          {{- if .Values.packageMirror.aptYum.startupProbe.enabled }}
-          startupProbe:
-            httpGet:
-              path: {{ .Values.packageMirror.aptYum.startupProbe.path }}
-              port: {{ .Values.packageMirror.aptYum.portName }}
-            initialDelaySeconds: {{ .Values.packageMirror.aptYum.startupProbe.initialDelaySeconds }}
-            periodSeconds: {{ .Values.packageMirror.aptYum.startupProbe.periodSeconds }}
-            timeoutSeconds: {{ .Values.packageMirror.aptYum.startupProbe.timeoutSeconds }}
-            failureThreshold: {{ .Values.packageMirror.aptYum.startupProbe.failureThreshold }}
-            successThreshold: {{ .Values.packageMirror.aptYum.startupProbe.successThreshold }}
-          {{- end }}
           resources:
             {{- toYaml (default .Values.packageMirror.resources .Values.packageMirror.aptYum.resources) | nindent 12 }}
           volumeMounts:
@@ -292,6 +301,8 @@ spec:
               value: {{ .Values.packageMirror.pip.port | quote }}
             - name: NPM_PORT
               value: {{ .Values.packageMirror.npm.port | quote }}
+            - name: NPM_METRICS_PORT
+              value: {{ .Values.packageMirror.npm.metricsPort | quote }}
             - name: APT_PORT
               value: {{ .Values.packageMirror.aptYum.port | quote }}
             - name: GIT_PORT
@@ -335,6 +346,9 @@ spec:
             {{- else }}
             - name: {{ include "buildkit-service.packageMirror.pipCacheVolumeName" . }}
               mountPath: /cache/proxpi
+              readOnly: true
+            - name: {{ include "buildkit-service.packageMirror.npmCacheVolumeName" . }}
+              mountPath: /cache/verdaccio
               readOnly: true
             - name: {{ include "buildkit-service.packageMirror.aptYumCacheVolumeName" . }}
               mountPath: /cache/apt-cacher-ng
@@ -396,7 +410,7 @@ spec:
               mountPath: /etc/package-mirror/cache-gc.py
               subPath: cache-gc.py
         {{- end }}
-      {{- with (default .Values.packageMirror.nodeSelector .Values.packageMirror.deployment.nodeSelector) }}
+      {{- with .Values.packageMirror.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -413,7 +427,7 @@ spec:
             matchLabels:
               {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 14 }}
       {{- end }}
-      {{- with (default .Values.packageMirror.tolerations .Values.packageMirror.deployment.tolerations) }}
+      {{- with .Values.packageMirror.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

@@ -14,7 +14,9 @@ metadata:
   {{- end }}
 spec:
   type: {{ $cfg.publicService.type }}
+  {{- if has $cfg.publicService.type (list "NodePort" "LoadBalancer") }}
   externalTrafficPolicy: {{ $cfg.publicService.externalTrafficPolicy }}
+  {{- end }}
   ports:
     - name: {{ $cfg.container.portName }}
       port: {{ $cfg.publicService.port }}

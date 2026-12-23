@@ -1,7 +1,12 @@
 {{- if and .Values.buildkit.enabled .Values.buildctlDaemon.enabled }}
-{{- $buildkitdAddr := required "Values.buildctlDaemon.buildkitdAddr is required" .Values.buildctlDaemon.buildkitdAddr -}}
+{{- include "buildkit-service.validateModes" .Values.buildctlDaemon -}}
+{{- $buildkitdAddr := default (include "buildkit-service.workerAddress" .) .Values.buildctlDaemon.buildkitdAddr -}}
 {{- $imagePullSecretName := include "buildkit-service.imagePullSecretName" . -}}
 {{- $registryAuthSecretName := .Values.buildctlDaemon.registryAuthSecretName | default $imagePullSecretName -}}
+{{- $daemonImage := include "buildkit-service.image" . -}}
+{{- with .Values.buildctlDaemon.image -}}
+{{- $daemonImage = . -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,10 +29,15 @@ spec:
         {{- with .Values.buildctlDaemon.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- if or $registryAuthSecretName .Values.buildctlDaemon.podAnnotations }}
       annotations:
+        {{- if and $registryAuthSecretName (eq $registryAuthSecretName $imagePullSecretName) }}
+        checksum/registry-config: {{ include "buildkit-service.registryConfigJson" . | sha256sum }}
+        {{- end }}
         {{- with .Values.buildctlDaemon.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- end }}
     spec:
       {{- with .Values.buildctlDaemon.affinity }}
       affinity:
@@ -44,16 +54,8 @@ spec:
             - {{ .Values.buildctlDaemon.listen | quote }}
             - --buildkitd-addr
             - {{ $buildkitdAddr | quote }}
-            {{- if .Values.buildctlDaemon.buildkitTLS.enabled }}
-            - --tlsdir
-            - /var/run/secrets/buildkit-tls
-            {{- with .Values.buildctlDaemon.buildkitTLS.serverName }}
-            - --tlsservername
-            - {{ . | quote }}
-            {{- end }}
-            {{- end }}
-            - --auth-token-file
-            - /var/run/secrets/buildctl-daemon/token
+            - --auth-token
+            - "$(BUILDCTL_DAEMON_TOKEN)"
             - --work-dir
             - {{ .Values.buildctlDaemon.workDir | quote }}
             - --default-mode
@@ -62,26 +64,18 @@ spec:
             - --modes-json
             - {{ toJson . | quote }}
             {{- end }}
-            {{- with .Values.buildctlDaemon.routingTargets }}
-            - --routing-targets-json
+            {{- with .Values.buildctlDaemon.acrRoutingTargets }}
+            - --acr-routing-targets-json
             - {{ toJson . | quote }}
+            {{- end }}
+            {{- with .Values.buildctlDaemon.inputBudgetBytes }}
+            - --input-budget-bytes
+            - {{ . | int64 | quote }}
             {{- end }}
             - --keep-ttl
             - {{ .Values.buildctlDaemon.keepTTL | quote }}
             - --max-log-bytes
             - {{ .Values.buildctlDaemon.maxLogBytes | int | quote }}
-            - --max-request-bytes
-            - {{ .Values.buildctlDaemon.maxRequestBytes | int64 | quote }}
-            - --max-extracted-bytes
-            - {{ .Values.buildctlDaemon.maxExtractedBytes | int64 | quote }}
-            - --max-archive-files
-            - {{ .Values.buildctlDaemon.maxArchiveFiles | int | quote }}
-            - --max-retained-tasks
-            - {{ .Values.buildctlDaemon.maxRetainedTasks | int | quote }}
-            - --max-work-dir-bytes
-            - {{ .Values.buildctlDaemon.maxWorkDirBytes | int64 | quote }}
-            - --upload-read-timeout
-            - {{ .Values.buildctlDaemon.uploadReadTimeout | quote }}
             - --addr-concurrency
             - {{ .Values.buildctlDaemon.addrConcurrency | int | quote }}
             {{- if .Values.buildctlDaemon.maxConcurrency }}
@@ -102,12 +96,25 @@ spec:
             - --pprof-listen
             - {{ .Values.buildctlDaemon.pprof.listen | quote }}
             {{- end }}
-          {{- if .Values.observability.tracing.enabled }}
           env:
-            {{- include "buildkit-service.telemetryEnv" (dict "root" . "service" "buildctl-daemon") | nindent 12 }}
-          {{- end }}
-          image: {{ include "buildkit-service.buildctlDaemonImage" . }}
-          imagePullPolicy: {{ include "buildkit-service.buildctlDaemonImagePullPolicy" . }}
+            {{- if $.Values.defaultImageType }}
+            {{- include "buildkit-service.defaultImageTypeEnv" $ | nindent 12 }}
+            {{- end }}
+            - name: BUILDCTL_DAEMON_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "buildkit-service.buildctlDaemonSecretName" . | quote }}
+                  key: token
+            {{- with .Values.buildctlDaemon.sharedBaseImage }}
+            - name: BUILDCTL_DAEMON_SHARED_BASE_IMAGE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.buildctlDaemon.goMemLimit }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
+          image: {{ $daemonImage }}
+          imagePullPolicy: {{ include "buildkit-service.imagePullPolicy" . }}
           livenessProbe:
             failureThreshold: {{ .Values.buildctlDaemon.container.livenessProbe.failureThreshold }}
             httpGet:
@@ -141,21 +148,8 @@ spec:
             {{- toYaml .Values.buildctlDaemon.container.securityContext | nindent 12 }}
           terminationMessagePath: {{ .Values.terminationMessagePath }}
           terminationMessagePolicy: {{ .Values.terminationMessagePolicy }}
-          volumeMounts:
-            {{- if .Values.observability.tracing.caSecretName }}
-            - name: otel-ca
-              mountPath: /var/run/secrets/otel
-              readOnly: true
-            {{- end }}
-            - name: daemon-token
-              mountPath: /var/run/secrets/buildctl-daemon
-              readOnly: true
-            {{- if .Values.buildctlDaemon.buildkitTLS.enabled }}
-            - name: buildkit-tls
-              mountPath: /var/run/secrets/buildkit-tls
-              readOnly: true
-            {{- end }}
           {{- if $registryAuthSecretName }}
+          volumeMounts:
             - name: docker-config
               mountPath: /root/.docker
               readOnly: true
@@ -175,31 +169,8 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      volumes:
-        {{- if .Values.observability.tracing.caSecretName }}
-        - name: otel-ca
-          secret:
-            secretName: {{ .Values.observability.tracing.caSecretName }}
-        {{- end }}
-        - name: daemon-token
-          secret:
-            secretName: {{ include "buildkit-service.buildctlDaemonSecretName" . }}
-            items:
-              - key: token
-                path: token
-        {{- if .Values.buildctlDaemon.buildkitTLS.enabled }}
-        - name: buildkit-tls
-          secret:
-            secretName: {{ required "Values.buildctlDaemon.buildkitTLS.secretName is required when TLS is enabled" .Values.buildctlDaemon.buildkitTLS.secretName }}
-            items:
-              - key: ca.pem
-                path: ca.pem
-              - key: cert.pem
-                path: cert.pem
-              - key: key.pem
-                path: key.pem
-        {{- end }}
       {{- if $registryAuthSecretName }}
+      volumes:
         - name: docker-config
           secret:
             secretName: {{ $registryAuthSecretName }}

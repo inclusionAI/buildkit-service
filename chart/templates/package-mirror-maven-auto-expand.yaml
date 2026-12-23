@@ -1,0 +1,28 @@
+{{- if and .Values.packageMirror.enabled .Values.packageMirror.maven.enabled .Values.packageMirror.maven.persistence.enabled .Values.packageMirror.maven.autoExpand.enabled }}
+apiVersion: storage.alibabacloud.com/v1alpha1
+kind: StorageAutoScalerPolicy
+metadata:
+  name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maven
+spec:
+  namespaces:
+    - {{ include "buildkit-service.packageMirror.namespace" . }}
+  pvcSelector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: maven
+  conditions:
+    - name: disk-usage-high
+      key: volume-capacity-used-percentage
+      operator: Gt
+      values:
+        - {{ .Values.packageMirror.maven.autoExpand.thresholdPercent | quote }}
+  actions:
+    - name: expand-volume
+      type: volume-expand
+      params:
+        scale: {{ .Values.packageMirror.maven.autoExpand.scale | quote }}
+        limits: {{ .Values.packageMirror.maven.autoExpand.limit | quote }}
+{{- end }}

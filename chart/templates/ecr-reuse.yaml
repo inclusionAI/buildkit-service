@@ -1,0 +1,133 @@
+{{- $cfg := .Values.packageMirror.ecrReuse }}
+{{- if and .Values.packageMirror.enabled $cfg.enabled }}
+{{- if $cfg.rules }}{{ fail "ecrReuse.rules retired; review repository aliases explicitly before using repositories" }}{{ end }}
+{{- if not (kindIs "slice" $cfg.repositories) }}{{ fail "ecrReuse.repositories must be a list" }}{{ end }}
+{{- range $cfg.repositories }}
+{{- if not (regexMatch "^[a-z0-9]+([._-][a-z0-9]+)*$" .) }}{{ fail "expected exact official image names" }}{{ end }}
+{{- end }}
+{{- $repo := "^[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$" }}
+{{- if not (kindIs "map" $cfg.acrRepositories) }}{{ fail "ecrReuse.acrRepositories must be a map" }}{{ end }}
+{{- range $source, $target := $cfg.acrRepositories }}
+{{- if not (and (regexMatch $repo $source) (regexMatch $repo $target)) }}{{ fail "expected namespace/repository for ECR and ACR" }}{{ end }}
+{{- end }}
+{{- $legacy := or $cfg.repositories $cfg.acrRepositories }}
+{{- if and $legacy $cfg.imageMappings }}{{ fail "choose imageMappings or legacy rules" }}{{ end }}
+{{- if not (kindIs "map" $cfg.imageMappings) }}{{ fail "imageMappings must be a map" }}{{ end }}
+{{- if gt (len ($cfg.imageMappings | mustToJson)) 65536 }}{{ fail "imageMappings exceeds 64 KiB" }}{{ end }}
+{{- $targets := dict }}
+{{- $needsACR := not (empty $cfg.acrRepositories) }}
+{{- range $key, $rule := $cfg.imageMappings }}
+{{- if not (regexMatch "^public[.]ecr[.]aws/[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$" $key) }}{{ fail "invalid ECR source" }}{{ end }}
+{{- $src := first (splitList ":" $key) }}
+{{- $hub := and (regexMatch "^public[.]ecr[.]aws/docker/library/[^/]+$" $key) (eq $rule.target (replace "public.ecr.aws/docker/" "docker.io/" $key)) }}
+{{- if not (or $hub (and (hasPrefix "acr/" $rule.target) (regexMatch $repo (trimPrefix "acr/" $rule.target)))) }}{{ fail "invalid destination" }}{{ end }}
+{{- if not $hub }}{{ $needsACR = true }}{{ end }}
+{{- if and (hasKey $targets $src) (ne (get $targets $src) $rule.target) }}{{ fail "conflicting repository targets" }}{{ end }}
+{{- $_ := set $targets $src $rule.target }}
+{{- if contains ":" $key }}
+{{- if or (ne (len $rule) 2) (not (regexMatch "^sha256:[0-9a-f]{64}$" ($rule.digest | default ""))) }}{{ fail "pin requires digest" }}{{ end }}
+{{- else if ne (len $rule) 1 }}{{ fail "repository rule only takes target" }}{{ end }}
+{{- end }}
+{{- if and $needsACR (empty (trim $cfg.acrCache)) }}{{ fail "set packageMirror.ecrReuse.acrCache for ACR replicas" }}{{ end }}
+{{- $ns := include "buildkit-service.packageMirror.namespace" . }}
+{{- $name := "registry-ecr-reuse" }}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-rules
+  namespace: {{ $ns }}
+data:
+  {{- if $legacy }}
+  acr.json: {{ $cfg.acrRepositories | mustToJson | quote }}
+  rules.json: {{ $cfg.repositories | mustToJson | quote }}
+  {{- else }}
+  rules.json: {{ $cfg.imageMappings | mustToJson | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-code
+  namespace: {{ $ns }}
+data:
+  mirror.py: |
+{{ .Files.Get "files/ecr-reuse.py" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+spec:
+  selector: {{ $labels | toJson }}
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+spec:
+  replicas: {{ $cfg.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {{ $labels | toJson }}
+  template:
+    metadata:
+      labels: {{ $labels | toJson }}
+      annotations:
+        checksum/code: {{ .Files.Get "files/ecr-reuse.py" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 180
+      {{- with .Values.packageMirror.nodeSelector }}
+      nodeSelector: {{ . | toJson }}
+      {{- end }}
+      {{- with .Values.packageMirror.tolerations }}
+      tolerations: {{ . | toJson }}
+      {{- end }}
+      containers:
+        - name: mirror
+          image: {{ $cfg.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-Bu", "/code/mirror.py"]
+          env:
+            - name: POLICY_FILE
+              value: /rules/rules.json
+            - name: ACR_POLICY_FILE
+              value: /rules/acr.json
+            {{- with $cfg.acrCache }}
+            - name: ACR_CACHE
+              value: {{ . | trim | quote }}
+            {{- end }}
+            - name: HUB_CACHE
+              value: {{ printf "registry-dockerhub.%s.svc.cluster.local" $ns | quote }}
+          ports:
+            - containerPort: 8080
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python3", "-c", "import time; time.sleep(8)"]
+          readinessProbe:
+            httpGet: {path: /v2/, port: 8080}
+          securityContext:
+            runAsUser: 65532
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources: {{ $cfg.resources | toJson }}
+          volumeMounts:
+            - {name: code, mountPath: /code, readOnly: true}
+            - {name: rules, mountPath: /rules, readOnly: true}
+      volumes:
+        - name: code
+          configMap: {name: {{ $name }}-code}
+        - name: rules
+          configMap: {name: {{ $name }}-rules}
+{{- end }}

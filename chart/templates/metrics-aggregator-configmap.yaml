@@ -27,13 +27,11 @@
     "url" (printf "http://%s.%s.svc.%s:%d/metrics" .Values.packageMirror.metrics.serviceName $pmns $domain (int .Values.packageMirror.service.port))) }}
 {{- end }}
 {{- if and .Values.packageMirror.enabled .Values.packageMirror.maven.enabled .Values.packageMirror.maven.cacheMetrics.enabled }}
-{{- /* Each replica owns an independent data directory and dirsize_sum always
-   aggregates across the resolved pod IPs, so summing is correct here. */}}
 {{- $jobs = append $jobs (dict
     "kind" "dirsize_sum"
     "name" "package_mirror_maven"
     "prefix" "package_mirror"
-    "dns" (printf "%s-metrics.%s.svc.%s" .Values.packageMirror.maven.serviceName $pmns $domain)
+    "dns" (printf "%s-headless.%s.svc.%s" .Values.packageMirror.maven.serviceName $pmns $domain)
     "port" (int .Values.packageMirror.maven.cacheMetrics.port)
     "path" "/metrics") }}
 {{- end }}
@@ -44,7 +42,7 @@
 {{- $cacheAgg = "first" }}
 {{- end }}
 {{- range $selectedMirrors }}
-{{- if .enabled }}
+{{- if and .enabled (not .shareWith) }}
 {{- $metricsSvc := printf "%s-metrics.%s.svc.%s" .serviceName $pmns $domain }}
 {{- $jobs = append $jobs (dict
     "kind" "registry"

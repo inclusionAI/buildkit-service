@@ -1,0 +1,216 @@
+{{- if and .Values.packageMirror.enabled .Values.packageMirror.maven.enabled }}
+{{- $maven := .Values.packageMirror.maven -}}
+{{- $topologySpread := .Values.packageMirror.topologySpread | default dict -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maven
+spec:
+  serviceName: {{ printf "%s-headless" $maven.serviceName }}
+  podManagementPolicy: Parallel
+  {{- if not $maven.autoscaling.enabled }}
+  replicas: {{ $maven.replicaCount }}
+  {{- end }}
+  updateStrategy:
+    type: RollingUpdate
+  {{- if $maven.persistence.enabled }}
+  # HPA scale-down retains each ordinal's warm cache. A future scale-up reuses
+  # the same PVC instead of starting from an empty Maven Central cache.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ $maven.persistence.retentionPolicy.whenDeleted }}
+    whenScaled: {{ $maven.persistence.retentionPolicy.whenScaled }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: maven
+  template:
+    metadata:
+      labels:
+        {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: maven
+        {{- with .Values.packageMirror.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/package-mirror-maven-configmap.yaml") . | sha256sum }}
+        {{- with .Values.packageMirror.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: 60
+      {{- with .Values.packageMirror.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml (default .Values.packageMirror.podSecurityContext $maven.podSecurityContext) | nindent 8 }}
+      containers:
+        - name: maven
+          image: {{ printf "%s:%s" $maven.image.repository $maven.image.tag }}
+          imagePullPolicy: {{ $maven.image.pullPolicy }}
+          securityContext:
+            {{- toYaml (default .Values.packageMirror.securityContext $maven.securityContext) | nindent 12 }}
+          command:
+            - /bin/sh
+            - /etc/maven-mirror/run.sh
+          env:
+            - name: CACHE_HIGH_WATERMARK_RATIO
+              value: {{ $maven.cache.highWatermarkRatio | quote }}
+            - name: CAPACITY_CHECK_INTERVAL_SECONDS
+              value: {{ $maven.cache.capacityCheckIntervalSeconds | quote }}
+          ports:
+            - name: {{ $maven.portName }}
+              containerPort: {{ $maven.port }}
+              protocol: {{ $maven.protocol }}
+          startupProbe:
+            httpGet:
+              path: {{ $maven.startupProbe.path }}
+              port: {{ $maven.portName }}
+            initialDelaySeconds: {{ $maven.startupProbe.initialDelaySeconds }}
+            periodSeconds: {{ $maven.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ $maven.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ $maven.startupProbe.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: {{ $maven.livenessProbe.path }}
+              port: {{ $maven.portName }}
+            initialDelaySeconds: {{ $maven.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ $maven.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ $maven.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ $maven.livenessProbe.failureThreshold }}
+            successThreshold: {{ $maven.livenessProbe.successThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ $maven.readinessProbe.path }}
+              port: {{ $maven.portName }}
+            initialDelaySeconds: {{ $maven.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ $maven.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ $maven.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ $maven.readinessProbe.failureThreshold }}
+            successThreshold: {{ $maven.readinessProbe.successThreshold }}
+          resources:
+            {{- toYaml $maven.resources | nindent 12 }}
+          volumeMounts:
+            - name: {{ include "buildkit-service.packageMirror.mavenCacheVolumeName" . }}
+              mountPath: /var/cache/nginx/maven
+            - name: {{ include "buildkit-service.packageMirror.mavenConfigVolumeName" . }}
+              mountPath: /etc/maven-mirror
+              readOnly: true
+            - name: maven-tmp
+              mountPath: /tmp
+        {{- if $maven.cacheMetrics.enabled }}
+        - name: cache-metrics
+          image: {{ printf "%s:%s" .Values.packageMirror.metrics.image.repository .Values.packageMirror.metrics.image.tag }}
+          imagePullPolicy: {{ .Values.packageMirror.metrics.image.pullPolicy }}
+          securityContext:
+            {{- toYaml (default .Values.packageMirror.securityContext $maven.securityContext) | nindent 12 }}
+          command:
+            - python3
+            - /etc/maven-mirror/dir-size-exporter.py
+          env:
+            - name: METRICS_PORT
+              value: {{ $maven.cacheMetrics.port | quote }}
+            - name: METRIC_PREFIX
+              value: package_mirror
+            - name: TARGETS
+              value: maven=/var/cache/nginx/maven
+            - name: DIR_STATS_TTL_SECONDS
+              value: {{ $maven.cacheMetrics.dirStatsTtlSeconds | quote }}
+            - name: USED_BYTES_MODE
+              value: filesystem
+          ports:
+            - name: {{ $maven.cacheMetrics.portName }}
+              containerPort: {{ $maven.cacheMetrics.port }}
+              protocol: {{ $maven.protocol }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $maven.cacheMetrics.portName }}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $maven.cacheMetrics.portName }}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml $maven.cacheMetrics.resources | nindent 12 }}
+          volumeMounts:
+            - name: {{ include "buildkit-service.packageMirror.mavenCacheVolumeName" . }}
+              mountPath: /var/cache/nginx/maven
+              readOnly: true
+            - name: {{ include "buildkit-service.packageMirror.mavenConfigVolumeName" . }}
+              mountPath: /etc/maven-mirror/dir-size-exporter.py
+              subPath: dir-size-exporter.py
+              readOnly: true
+            - name: maven-tmp
+              mountPath: /tmp
+        {{- end }}
+      {{- with (default .Values.packageMirror.nodeSelector $maven.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.packageMirror.affinity $maven.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if (get $topologySpread "enabled") }}
+      topologySpreadConstraints:
+        - maxSkew: {{ get $topologySpread "maxSkew" | default 1 }}
+          topologyKey: {{ get $topologySpread "topologyKey" | default "kubernetes.io/hostname" | quote }}
+          whenUnsatisfiable: {{ get $topologySpread "whenUnsatisfiable" | default "ScheduleAnyway" }}
+          labelSelector:
+            matchLabels:
+              {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: maven
+      {{- end }}
+      {{- with (default .Values.packageMirror.tolerations $maven.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: {{ include "buildkit-service.packageMirror.mavenConfigVolumeName" . }}
+          configMap:
+            name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+            defaultMode: 0555
+        - name: maven-tmp
+          emptyDir: {}
+        {{- if not $maven.persistence.enabled }}
+        - name: {{ include "buildkit-service.packageMirror.mavenCacheVolumeName" . }}
+          emptyDir:
+            {{- with .Values.packageMirror.persistence.emptyDir.mavenSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+        {{- end }}
+  {{- if $maven.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: {{ include "buildkit-service.packageMirror.mavenCacheVolumeName" . }}
+        labels:
+          {{- include "buildkit-service.packageMirror.mavenSelectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: maven
+        {{- with $maven.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml $maven.persistence.accessModes | nindent 10 }}
+        resources:
+          requests:
+            storage: {{ $maven.persistence.size }}
+        {{- with $maven.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+  {{- end }}
+{{- end }}

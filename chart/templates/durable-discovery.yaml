@@ -1,0 +1,47 @@
+{{- if and .Values.durableExecution.enabled .Values.durableExecution.executor.workerDiscovery.enabled }}
+{{- $name := printf "%s-durable-discovery" .Release.Name }}
+{{- $ns := include "buildkit-service.namespace" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+rules:
+  {{- if .Values.durableExecution.liveLimits.enabled }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ .Release.Name }}-durable-limits"]
+    verbs: ["get"]
+  {{- end }}
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: {{ splitList "," (include "buildkit-service.workerNames" .) | toJson }}
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $ns }}
+{{- end }}

@@ -1,0 +1,2 @@
+# Replace this example with an image accessible to your Dragonfly cluster.
+registry.example.com/library/ubuntu:22.04

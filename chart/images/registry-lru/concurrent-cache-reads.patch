@@ -1,0 +1,237 @@
+diff --git a/registry/proxy/proxyblobstore.go b/registry/proxy/proxyblobstore.go
+index 2f6fc8be..5e270ad2 100644
+--- a/registry/proxy/proxyblobstore.go
++++ b/registry/proxy/proxyblobstore.go
+@@ -171,15 +171,15 @@ func (pbs *proxyBlobStore) refreshSchedulerOnCacheHit(ctx context.Context, dgst
+ }
+ 
+ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
+-	var lruMu sync.Locker
++	var lruMu *sync.RWMutex
+ 	if pbs.lruEnabled {
+ 		lruMu = pbs.scheduler.EvictionLock(dgst)
+-		lruMu.Lock()
++		lruMu.RLock()
+ 	}
+ 	served, err := pbs.serveLocal(ctx, w, r, dgst)
+ 	if err != nil {
+ 		if lruMu != nil {
+-			lruMu.Unlock()
++			lruMu.RUnlock()
+ 		}
+ 		dcontext.GetLogger(ctx).Errorf("Error serving blob from local storage: %s", err.Error())
+ 		return err
+@@ -192,12 +192,12 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
+ 		// been written to the client.
+ 		pbs.refreshSchedulerOnCacheHit(ctx, dgst)
+ 		if lruMu != nil {
+-			lruMu.Unlock()
++			lruMu.RUnlock()
+ 		}
+ 		return nil
+ 	}
+ 	if lruMu != nil {
+-		lruMu.Unlock()
++		lruMu.RUnlock()
+ 	}
+ 
+ 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
+diff --git a/registry/proxy/proxyblobstore_test.go b/registry/proxy/proxyblobstore_test.go
+index 8a6af3cd..9be71545 100644
+--- a/registry/proxy/proxyblobstore_test.go
++++ b/registry/proxy/proxyblobstore_test.go
+@@ -623,6 +623,111 @@ func TestProxyStoreServeBlobTouchesScheduler(t *testing.T) {
+ 	}
+ }
+ 
++type blockingResponseWriter struct {
++	http.ResponseWriter
++	entered chan struct{}
++	release <-chan struct{}
++	once    sync.Once
++}
++
++func (w *blockingResponseWriter) Write(p []byte) (int, error) {
++	w.once.Do(func() { close(w.entered) })
++	<-w.release
++	return w.ResponseWriter.Write(p)
++}
++
++// TestProxyStoreServeBlobAllowsConcurrentCacheHits guards against serializing
++// every client that pulls the same popular layer. The eviction lock must keep
++// a writer/deleter out while bytes are being served, but readers can safely
++// share the immutable content-addressed blob.
++func TestProxyStoreServeBlobAllowsConcurrentCacheHits(t *testing.T) {
++	ctx := context.Background()
++	nameRef, err := reference.WithName("concurrent/hot")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	drv := inmemory.New()
++	reg, err := storage.NewRegistry(ctx, drv, storage.EnableDelete, storage.DisableDigestResumption)
++	if err != nil {
++		t.Fatal(err)
++	}
++	repo, err := reg.Repository(ctx, nameRef)
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload := []byte("popular immutable layer")
++	desc, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", payload)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	s := scheduler.New(ctx, drv, "/scheduler-concurrent-hits.json")
++	s.DisableTTL()
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer s.Stop()
++	store := &proxyBlobStore{
++		localStore:     repo.Blobs(ctx),
++		remoteStore:    repo.Blobs(ctx),
++		scheduler:      s,
++		repositoryName: nameRef,
++		authChallenger: &mockChallenger{},
++		lruEnabled:     true,
++	}
++
++	firstEntered := make(chan struct{})
++	firstRelease := make(chan struct{})
++	firstRecorder := httptest.NewRecorder()
++	firstWriter := &blockingResponseWriter{
++		ResponseWriter: firstRecorder,
++		entered:        firstEntered,
++		release:        firstRelease,
++	}
++	firstDone := make(chan error, 1)
++	go func() {
++		request := httptest.NewRequest(http.MethodGet, "/v2/concurrent/hot/blobs/"+desc.Digest.String(), nil)
++		firstDone <- store.ServeBlob(ctx, firstWriter, request, desc.Digest)
++	}()
++	<-firstEntered
++
++	secondEntered := make(chan struct{})
++	secondRelease := make(chan struct{})
++	close(secondRelease)
++	secondRecorder := httptest.NewRecorder()
++	secondWriter := &blockingResponseWriter{
++		ResponseWriter: secondRecorder,
++		entered:        secondEntered,
++		release:        secondRelease,
++	}
++	secondDone := make(chan error, 1)
++	go func() {
++		request := httptest.NewRequest(http.MethodGet, "/v2/concurrent/hot/blobs/"+desc.Digest.String(), nil)
++		secondDone <- store.ServeBlob(ctx, secondWriter, request, desc.Digest)
++	}()
++
++	concurrent := false
++	select {
++	case <-secondEntered:
++		concurrent = true
++	case <-time.After(time.Second):
++	}
++	close(firstRelease)
++	if err := <-firstDone; err != nil {
++		t.Fatalf("first ServeBlob: %v", err)
++	}
++	if err := <-secondDone; err != nil {
++		t.Fatalf("second ServeBlob: %v", err)
++	}
++	if !concurrent {
++		t.Fatal("second cache hit was serialized behind the first reader")
++	}
++	if !bytes.Equal(firstRecorder.Body.Bytes(), payload) || !bytes.Equal(secondRecorder.Body.Bytes(), payload) {
++		t.Fatal("concurrent cache hit returned unexpected content")
++	}
++}
++
+ func TestProxyStoreCrossUpstreamBlobUsesSharedCAS(t *testing.T) {
+ 	ctx := context.Background()
+ 	localDriver := inmemory.New()
+diff --git a/registry/proxy/scheduler/scheduler.go b/registry/proxy/scheduler/scheduler.go
+index cc41d74b..4f150183 100644
+--- a/registry/proxy/scheduler/scheduler.go
++++ b/registry/proxy/scheduler/scheduler.go
+@@ -68,7 +68,7 @@ func New(ctx context.Context, driver driver.StorageDriver, path string) *TTLExpi
+ 		stopped:         true,
+ 		doneChan:        make(chan struct{}),
+ 		saveTimer:       time.NewTicker(indexSaveFrequency),
+-		evictLocks:      new([evictLockStripes]sync.Mutex),
++		evictLocks:      new([evictLockStripes]sync.RWMutex),
+ 	}
+ }
+ 
+@@ -101,7 +101,7 @@ type TTLExpirationScheduler struct {
+ 	// a fixed-size striped lock table (see evictLockStripes) so memory
+ 	// stays bounded regardless of how many distinct digests are seen over
+ 	// the lifetime of the scheduler.
+-	evictLocks *[evictLockStripes]sync.Mutex
++	evictLocks *[evictLockStripes]sync.RWMutex
+ 
+ 	// reconciled flips to true once the bootstrap reconcile goroutine has
+ 	// finished registering every on-disk link with the scheduler. After
+@@ -280,7 +280,11 @@ func (ttles *TTLExpirationScheduler) AddManifestIfAbsent(manifestRef reference.C
+ 	return true, nil
+ }
+ 
+-// EvictionLock returns a striped mutex used to serialise OnBlobExpire
++// EvictionLock returns a striped read/write mutex used to coordinate blob
++// streaming with cache mutation. Cache hits take a read lock so concurrent
++// clients can stream the same blob, while cache writes and eviction take the
++// write lock so a blob cannot be removed or replaced underneath a reader.
++// It also serialises OnBlobExpire
+ // processing across all repositories sharing dgst. The proxy callback
+ // acquires this lock for the full delete-link / ref-count / vacuum
+ // sequence so that concurrent expiries for the same digest do not race
+@@ -288,7 +292,7 @@ func (ttles *TTLExpirationScheduler) AddManifestIfAbsent(manifestRef reference.C
+ // table (evictLockStripes); two digests hashing to the same stripe are
+ // over-serialised but never deadlock or lose correctness. Memory is
+ // O(evictLockStripes), independent of how many digests are seen.
+-func (ttles *TTLExpirationScheduler) EvictionLock(dgst digest.Digest) *sync.Mutex {
++func (ttles *TTLExpirationScheduler) EvictionLock(dgst digest.Digest) *sync.RWMutex {
+ 	return &ttles.evictLocks[stripeIndex(dgst)]
+ }
+ 
+diff --git a/registry/proxy/scheduler/scheduler_test.go b/registry/proxy/scheduler/scheduler_test.go
+index e81e7aef..c74c5f2e 100644
+--- a/registry/proxy/scheduler/scheduler_test.go
++++ b/registry/proxy/scheduler/scheduler_test.go
+@@ -372,6 +372,34 @@ func TestEvictionLock(t *testing.T) {
+ 	}
+ 	m1.Unlock()
+ 	<-locked
++
++	// Readers may share the stripe, while a writer still waits for all
++	// readers to leave.
++	m1.RLock()
++	readLocked := make(chan struct{})
++	go func() {
++		m1.RLock()
++		close(readLocked)
++		m1.RUnlock()
++	}()
++	select {
++	case <-readLocked:
++	case <-time.After(30 * time.Millisecond):
++		t.Fatal("second RLock on the same mutex must not block")
++	}
++	writeLocked := make(chan struct{})
++	go func() {
++		m1.Lock()
++		close(writeLocked)
++		m1.Unlock()
++	}()
++	select {
++	case <-writeLocked:
++		t.Fatal("Lock must wait while an RLock is held")
++	case <-time.After(30 * time.Millisecond):
++	}
++	m1.RUnlock()
++	<-writeLocked
+ }
+ 
+ // TestClaimVacuumSerialisesConcurrentExpiries verifies the protocol

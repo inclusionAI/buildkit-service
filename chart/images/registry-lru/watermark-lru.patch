@@ -1,0 +1,863 @@
+diff --git a/configuration/configuration.go b/configuration/configuration.go
+index 4d1e326e..39212128 100644
+--- a/configuration/configuration.go
++++ b/configuration/configuration.go
+@@ -718,6 +718,20 @@ type Proxy struct {
+ 	// that cache writes don't hang indefinitely if the storage backend is slow.
+ 	// If not set, defaults to 5 minutes.
+ 	CacheWriteTimeout *time.Duration `yaml:"cachewritetimeout,omitempty"`
++
++	// LRU configures disk-watermark based eviction for pull-through caches.
++	// It is currently supported by the filesystem storage driver.
++	LRU LRU `yaml:"lru,omitempty"`
++}
++
++// LRU configures capacity-based least-recently-used eviction.
++type LRU struct {
++	Enabled       bool          `yaml:"enabled,omitempty"`
++	LowWatermark  float64       `yaml:"lowwatermark,omitempty"`
++	HighWatermark float64       `yaml:"highwatermark,omitempty"`
++	HardWatermark float64       `yaml:"hardwatermark,omitempty"`
++	Interval      time.Duration `yaml:"interval,omitempty"`
++	MinAge        time.Duration `yaml:"minage,omitempty"`
+ }
+ 
+ // ExecConfig defines the configuration for executing a command as a credential helper.
+diff --git a/registry/proxy/lru.go b/registry/proxy/lru.go
+new file mode 100644
+index 00000000..1998e5cc
+--- /dev/null
++++ b/registry/proxy/lru.go
+@@ -0,0 +1,160 @@
++package proxy
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/distribution/distribution/v3"
++	"github.com/distribution/distribution/v3/configuration"
++	"github.com/distribution/distribution/v3/internal/dcontext"
++	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
++	"github.com/distribution/distribution/v3/registry/storage"
++	"github.com/distribution/distribution/v3/registry/storage/driver"
++)
++
++const maxLRUEvictionsPerCycle = 10000
++
++type diskUsageProvider interface {
++	DiskUsage() (used, available uint64, err error)
++}
++
++type lruController struct {
++	ctx              context.Context
++	cancel           context.CancelFunc
++	wg               sync.WaitGroup
++	usage            diskUsageProvider
++	registry         distribution.Namespace
++	driver           driver.StorageDriver
++	vacuum           storage.Vacuum
++	scheduler        *scheduler.TTLExpirationScheduler
++	low, high, hard  float64
++	interval, minAge time.Duration
++	hardPressure     atomic.Bool
++}
++
++func newLRUController(parent context.Context, cfg configuration.LRU, drv driver.StorageDriver, registry distribution.Namespace, vacuum storage.Vacuum, sched *scheduler.TTLExpirationScheduler) (*lruController, error) {
++	usage, ok := drv.(diskUsageProvider)
++	if !ok {
++		return nil, fmt.Errorf("proxy LRU requires a storage driver with disk usage support, got %T", drv)
++	}
++	low, high, hard := cfg.LowWatermark, cfg.HighWatermark, cfg.HardWatermark
++	if low == 0 {
++		low = 0.80
++	}
++	if high == 0 {
++		high = 0.90
++	}
++	if hard == 0 {
++		hard = 0.95
++	}
++	if !(0 < low && low < high && high < hard && hard < 1) {
++		return nil, fmt.Errorf("proxy LRU watermarks must satisfy 0 < low < high < hard < 1")
++	}
++	interval, minAge := cfg.Interval, cfg.MinAge
++	if interval <= 0 {
++		interval = 30 * time.Second
++	}
++	if minAge < 0 {
++		return nil, fmt.Errorf("proxy LRU minage must not be negative")
++	}
++	if minAge == 0 {
++		minAge = 5 * time.Minute
++	}
++	ctx, cancel := context.WithCancel(parent)
++	return &lruController{ctx: ctx, cancel: cancel, usage: usage, registry: registry, driver: drv, vacuum: vacuum, scheduler: sched, low: low, high: high, hard: hard, interval: interval, minAge: minAge}, nil
++}
++
++func (c *lruController) Start() {
++	c.wg.Add(1)
++	go func() {
++		defer c.wg.Done()
++		c.runOnce()
++		ticker := time.NewTicker(c.interval)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-ticker.C:
++				c.runOnce()
++			case <-c.ctx.Done():
++				return
++			}
++		}
++	}()
++}
++
++func (c *lruController) Stop()                   { c.cancel(); c.wg.Wait() }
++func (c *lruController) CacheWriteAllowed() bool { return !c.hardPressure.Load() }
++
++func (c *lruController) readUsage() (float64, error) {
++	used, available, err := c.usage.DiskUsage()
++	if err != nil {
++		return 0, err
++	}
++	if used+available == 0 {
++		return 0, fmt.Errorf("filesystem reports zero usable capacity")
++	}
++	ratio := float64(used) / float64(used+available)
++	diskUsageRatio.Set(ratio)
++	pressure := ratio >= c.hard || (c.hardPressure.Load() && ratio > c.low)
++	c.hardPressure.Store(pressure)
++	if pressure {
++		lruHardPressure.Set(1)
++	} else {
++		lruHardPressure.Set(0)
++	}
++	return ratio, nil
++}
++
++func (c *lruController) runOnce() {
++	ratio, err := c.readUsage()
++	if err != nil {
++		lruErrors.Inc(1)
++		dcontext.GetLogger(c.ctx).WithError(err).Error("proxy LRU cannot read disk usage")
++		return
++	}
++	if ratio < c.high || !c.scheduler.Reconciled() {
++		return
++	}
++	lruActive.Set(1)
++	defer lruActive.Set(0)
++	for i := 0; i < maxLRUEvictionsPerCycle && ratio > c.low; i++ {
++		select {
++		case <-c.ctx.Done():
++			return
++		default:
++		}
++		candidate, err := c.scheduler.OldestBlobBefore(time.Now().Add(-c.minAge))
++		if err != nil {
++			lruErrors.Inc(1)
++			return
++		}
++		if candidate == nil {
++			lruExhausted.Inc(1)
++			dcontext.GetLogger(c.ctx).Warnf("proxy LRU exhausted eligible entries at disk usage %.4f", ratio)
++			return
++		}
++		evictMu := c.scheduler.EvictionLock(candidate.Reference.Digest())
++		evictMu.Lock()
++		if !c.scheduler.IsCurrent(candidate) {
++			evictMu.Unlock()
++			continue
++		}
++		err = evictBlobLocked(c.ctx, c.registry, c.driver, c.vacuum, c.scheduler, candidate.Reference)
++		if err != nil {
++			_ = c.scheduler.TouchBlob(candidate.Reference)
++			lruErrors.Inc(1)
++			dcontext.GetLogger(c.ctx).WithError(err).Warnf("proxy LRU failed to evict %s", candidate.Reference)
++		} else {
++			lruEvictions.Inc(1)
++		}
++		evictMu.Unlock()
++		ratio, err = c.readUsage()
++		if err != nil {
++			lruErrors.Inc(1)
++			return
++		}
++	}
++}
+diff --git a/registry/proxy/proxyblobstore.go b/registry/proxy/proxyblobstore.go
+index 666573fe..5988480e 100644
+--- a/registry/proxy/proxyblobstore.go
++++ b/registry/proxy/proxyblobstore.go
+@@ -25,6 +25,8 @@ type proxyBlobStore struct {
+ 	cacheWriteTimeout time.Duration
+ 	repositoryName    reference.Named
+ 	authChallenger    authChallenger
++	cacheWriteAllowed func() bool
++	lruEnabled        bool
+ }
+ 
+ var _ distribution.BlobStore = &proxyBlobStore{}
+@@ -85,7 +87,7 @@ func (pbs *proxyBlobStore) serveLocal(ctx context.Context, w http.ResponseWriter
+ // original TTL. Failures are logged and swallowed: the client response has
+ // already been written and a missed refresh only shortens the cache TTL.
+ func (pbs *proxyBlobStore) refreshSchedulerOnCacheHit(ctx context.Context, dgst digest.Digest) {
+-	if pbs.scheduler == nil || pbs.ttl == nil {
++	if pbs.scheduler == nil || (pbs.ttl == nil && !pbs.lruEnabled) {
+ 		return
+ 	}
+ 	blobRef, err := reference.WithDigest(pbs.repositoryName, dgst)
+@@ -93,14 +95,28 @@ func (pbs *proxyBlobStore) refreshSchedulerOnCacheHit(ctx context.Context, dgst
+ 		dcontext.GetLogger(ctx).Errorf("Error creating reference for cache-hit touch: %s", err)
+ 		return
+ 	}
+-	if err := pbs.scheduler.AddBlob(blobRef, *pbs.ttl); err != nil {
+-		dcontext.GetLogger(ctx).Errorf("Error refreshing scheduler entry on cache hit for %s: %s", blobRef, err)
++	var scheduleErr error
++	if pbs.ttl != nil {
++		scheduleErr = pbs.scheduler.AddBlob(blobRef, *pbs.ttl)
++	} else {
++		scheduleErr = pbs.scheduler.TouchBlob(blobRef)
++	}
++	if scheduleErr != nil {
++		dcontext.GetLogger(ctx).Errorf("Error refreshing scheduler entry on cache hit for %s: %s", blobRef, scheduleErr)
+ 	}
+ }
+ 
+ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
++	var lruMu sync.Locker
++	if pbs.lruEnabled {
++		lruMu = pbs.scheduler.EvictionLock(dgst)
++		lruMu.Lock()
++	}
+ 	served, err := pbs.serveLocal(ctx, w, r, dgst)
+ 	if err != nil {
++		if lruMu != nil {
++			lruMu.Unlock()
++		}
+ 		dcontext.GetLogger(ctx).Errorf("Error serving blob from local storage: %s", err.Error())
+ 		return err
+ 	}
+@@ -111,12 +127,22 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
+ 		// logged but do not fail the response — the bytes have already
+ 		// been written to the client.
+ 		pbs.refreshSchedulerOnCacheHit(ctx, dgst)
++		if lruMu != nil {
++			lruMu.Unlock()
++		}
+ 		return nil
+ 	}
++	if lruMu != nil {
++		lruMu.Unlock()
++	}
+ 
+ 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
+ 		return err
+ 	}
++	if pbs.cacheWriteAllowed != nil && !pbs.cacheWriteAllowed() {
++		_, err := pbs.copyContent(ctx, dgst, w, w.Header())
++		return err
++	}
+ 
+ 	mu.Lock()
+ 	_, ok := inflight[dgst]
+@@ -137,6 +163,12 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
+ 		mu.Unlock()
+ 	}()
+ 
++	if pbs.lruEnabled {
++		lruMu = pbs.scheduler.EvictionLock(dgst)
++		lruMu.Lock()
++		defer lruMu.Unlock()
++	}
++
+ 	// Create a detached context for the blob writer that won't be canceled
+ 	// when the HTTP request context is canceled. This allows the cache write
+ 	// to complete even if the client disconnects.
+@@ -180,10 +212,16 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
+ 		return err
+ 	}
+ 
+-	if pbs.scheduler != nil && pbs.ttl != nil {
+-		if err := pbs.scheduler.AddBlob(blobRef, *pbs.ttl); err != nil {
+-			dcontext.GetLogger(ctx).Errorf("Error adding blob: %s", err)
+-			return err
++	if pbs.scheduler != nil && (pbs.ttl != nil || pbs.lruEnabled) {
++		var scheduleErr error
++		if pbs.ttl != nil {
++			scheduleErr = pbs.scheduler.AddBlob(blobRef, *pbs.ttl)
++		} else {
++			scheduleErr = pbs.scheduler.TouchBlob(blobRef)
++		}
++		if scheduleErr != nil {
++			dcontext.GetLogger(ctx).Errorf("Error adding blob: %s", scheduleErr)
++			return scheduleErr
+ 		}
+ 	}
+ 
+@@ -222,6 +260,9 @@ func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte,
+ 		return []byte{}, err
+ 	}
+ 
++	if pbs.cacheWriteAllowed != nil && !pbs.cacheWriteAllowed() {
++		return blob, nil
++	}
+ 	_, err = pbs.localStore.Put(ctx, "", blob)
+ 	if err != nil {
+ 		return []byte{}, err
+diff --git a/registry/proxy/proxymanifeststore.go b/registry/proxy/proxymanifeststore.go
+index 29dcca9e..78e3e788 100644
+--- a/registry/proxy/proxymanifeststore.go
++++ b/registry/proxy/proxymanifeststore.go
+@@ -13,13 +13,14 @@ import (
+ )
+ 
+ type proxyManifestStore struct {
+-	ctx             context.Context
+-	localManifests  distribution.ManifestService
+-	remoteManifests distribution.ManifestService
+-	repositoryName  reference.Named
+-	scheduler       *scheduler.TTLExpirationScheduler
+-	ttl             *time.Duration
+-	authChallenger  authChallenger
++	ctx               context.Context
++	localManifests    distribution.ManifestService
++	remoteManifests   distribution.ManifestService
++	repositoryName    reference.Named
++	scheduler         *scheduler.TTLExpirationScheduler
++	ttl               *time.Duration
++	authChallenger    authChallenger
++	cacheWriteAllowed func() bool
+ }
+ 
+ var _ distribution.ManifestService = &proxyManifestStore{}
+@@ -63,6 +64,9 @@ func (pms proxyManifestStore) Get(ctx context.Context, dgst digest.Digest, optio
+ 	proxyMetrics.ManifestPush(uint64(len(payload)), !fromRemote)
+ 	if fromRemote {
+ 		proxyMetrics.ManifestPull(uint64(len(payload)))
++		if pms.cacheWriteAllowed != nil && !pms.cacheWriteAllowed() {
++			return manifest, nil
++		}
+ 
+ 		_, err = pms.localManifests.Put(ctx, manifest)
+ 		if err != nil {
+diff --git a/registry/proxy/proxymetrics.go b/registry/proxy/proxymetrics.go
+index 660618f0..ddd5d30c 100644
+--- a/registry/proxy/proxymetrics.go
++++ b/registry/proxy/proxymetrics.go
+@@ -18,7 +18,13 @@ var (
+ 	// pulledBytes is the size of total bytes pulled from the upstream for blob/manifest
+ 	pulledBytes = prometheus.ProxyNamespace.NewLabeledCounter("pulled_bytes", "The size of total bytes pulled from the upstream", "type")
+ 	// pushedBytes is the size of total bytes pushed to the client for blob/manifest
+-	pushedBytes = prometheus.ProxyNamespace.NewLabeledCounter("pushed_bytes", "The size of total bytes pushed to the client", "type")
++	pushedBytes     = prometheus.ProxyNamespace.NewLabeledCounter("pushed_bytes", "The size of total bytes pushed to the client", "type")
++	diskUsageRatio  = prometheus.ProxyNamespace.NewGauge("cache_disk_usage_ratio", "Filesystem cache disk usage ratio", metrics.Unit(""))
++	lruActive       = prometheus.ProxyNamespace.NewGauge("lru_active", "Whether a disk-watermark LRU cleanup cycle is active", metrics.Unit(""))
++	lruHardPressure = prometheus.ProxyNamespace.NewGauge("lru_hard_pressure", "Whether cache writes are bypassed at the hard watermark", metrics.Unit(""))
++	lruEvictions    = prometheus.ProxyNamespace.NewCounter("lru_evictions", "The number of repository blob references evicted by the disk-watermark LRU")
++	lruErrors       = prometheus.ProxyNamespace.NewCounter("lru_errors", "The number of disk-watermark LRU errors")
++	lruExhausted    = prometheus.ProxyNamespace.NewCounter("lru_exhausted", "The number of cleanup cycles with no eligible LRU candidate")
+ )
+ 
+ // Metrics is used to hold metric counters
+diff --git a/registry/proxy/proxyregistry.go b/registry/proxy/proxyregistry.go
+index 80f4f161..fa8da40b 100644
+--- a/registry/proxy/proxyregistry.go
++++ b/registry/proxy/proxyregistry.go
+@@ -37,6 +37,7 @@ type proxyingRegistry struct {
+ 	remoteURL         url.URL
+ 	authChallenger    authChallenger
+ 	basicAuth         auth.CredentialStore
++	lru               *lruController
+ }
+ 
+ // NewRegistryPullThroughCache creates a registry acting as a pull through cache
+@@ -66,8 +67,11 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 		cacheWriteTimeout = *config.CacheWriteTimeout
+ 	}
+ 
+-	if ttl != nil {
++	if ttl != nil || config.LRU.Enabled {
+ 		s = scheduler.New(ctx, driver, "/scheduler-state.json")
++		if ttl == nil && config.LRU.Enabled {
++			s.DisableTTL()
++		}
+ 		s.OnBlobExpire(func(ref reference.Reference) error {
+ 			r, ok := ref.(reference.Canonical)
+ 			if !ok {
+@@ -99,7 +103,11 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 			return nil
+ 		})
+ 
+-		s.OnReconcile(reconcileFromStorage(ctx, driver, *ttl))
++		if ttl != nil {
++			s.OnReconcile(reconcileFromStorage(ctx, driver, *ttl))
++		} else {
++			s.OnReconcile(reconcileLRUFromStorage(ctx, driver))
++		}
+ 
+ 		err = s.Start()
+ 		if err != nil {
+@@ -107,6 +115,18 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 		}
+ 	}
+ 
++	var lru *lruController
++	if config.LRU.Enabled {
++		lru, err = newLRUController(ctx, config.LRU, driver, registry, v, s)
++		if err != nil {
++			if s != nil {
++				_ = s.Stop()
++			}
++			return nil, err
++		}
++		lru.Start()
++	}
++
+ 	cs, b, err := func() (auth.CredentialStore, auth.CredentialStore, error) {
+ 		switch {
+ 		case config.Exec != nil:
+@@ -117,6 +137,12 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 		}
+ 	}()
+ 	if err != nil {
++		if lru != nil {
++			lru.Stop()
++		}
++		if s != nil {
++			_ = s.Stop()
++		}
+ 		return nil, err
+ 	}
+ 
+@@ -132,6 +158,7 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
+ 			cs:        cs,
+ 		},
+ 		basicAuth: b,
++		lru:       lru,
+ 	}, nil
+ }
+ 
+@@ -181,6 +208,10 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	var cacheWriteAllowed func() bool
++	if pr.lru != nil {
++		cacheWriteAllowed = pr.lru.CacheWriteAllowed
++	}
+ 
+ 	return &proxiedRepository{
+ 		blobStore: &proxyBlobStore{
+@@ -189,17 +220,20 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
+ 			scheduler:         pr.scheduler,
+ 			ttl:               pr.ttl,
+ 			cacheWriteTimeout: pr.cacheWriteTimeout,
++			cacheWriteAllowed: cacheWriteAllowed,
++			lruEnabled:        pr.lru != nil,
+ 			repositoryName:    name,
+ 			authChallenger:    pr.authChallenger,
+ 		},
+ 		manifests: &proxyManifestStore{
+-			repositoryName:  name,
+-			localManifests:  localManifests, // Options?
+-			remoteManifests: remoteManifests,
+-			ctx:             ctx,
+-			scheduler:       pr.scheduler,
+-			ttl:             pr.ttl,
+-			authChallenger:  pr.authChallenger,
++			repositoryName:    name,
++			localManifests:    localManifests, // Options?
++			remoteManifests:   remoteManifests,
++			ctx:               ctx,
++			scheduler:         pr.scheduler,
++			ttl:               pr.ttl,
++			authChallenger:    pr.authChallenger,
++			cacheWriteAllowed: cacheWriteAllowed,
+ 		},
+ 		name: name,
+ 		tags: &proxyTagService{
+@@ -224,6 +258,9 @@ type Closer interface {
+ }
+ 
+ func (pr *proxyingRegistry) Close() error {
++	if pr.lru != nil {
++		pr.lru.Stop()
++	}
+ 	if pr.scheduler == nil {
+ 		return nil
+ 	}
+@@ -327,6 +364,11 @@ func evictBlob(ctx context.Context, registry distribution.Namespace, drv driver.
+ 	evictMu := s.EvictionLock(r.Digest())
+ 	evictMu.Lock()
+ 	defer evictMu.Unlock()
++	return evictBlobLocked(ctx, registry, drv, v, s, r)
++}
++
++// evictBlobLocked performs eviction while the caller holds EvictionLock.
++func evictBlobLocked(ctx context.Context, registry distribution.Namespace, drv driver.StorageDriver, v storage.Vacuum, s *scheduler.TTLExpirationScheduler, r reference.Canonical) error {
+ 
+ 	repo, err := registry.Repository(ctx, r)
+ 	if err != nil {
+@@ -367,6 +409,41 @@ func evictBlob(ctx context.Context, registry distribution.Namespace, drv driver.
+ 	return v.RemoveBlob(r.Digest().String())
+ }
+ 
++// reconcileLRUFromStorage seeds LRU access times from repository link mtimes.
++func reconcileLRUFromStorage(ctx context.Context, drv driver.StorageDriver) scheduler.Reconciler {
++	return func(s *scheduler.TTLExpirationScheduler) error {
++		root := storage.RepositoriesRootPath()
++		var blobCount int
++		walkErr := drv.Walk(ctx, root, func(info driver.FileInfo) error {
++			if info.IsDir() {
++				return nil
++			}
++			repo, kind, dgst, ok := parseRepoLinkPath(root, info.Path())
++			if !ok || kind != linkKindBlob {
++				return nil
++			}
++			named, err := reference.WithName(repo)
++			if err != nil {
++				return nil
++			}
++			canonical, err := reference.WithDigest(named, dgst)
++			if err != nil {
++				return nil
++			}
++			added, err := s.TouchBlobIfAbsent(canonical, info.ModTime())
++			if err == nil && added {
++				blobCount++
++			}
++			return nil
++		})
++		if walkErr != nil && !errors.As(walkErr, &driver.PathNotFoundError{}) {
++			return fmt.Errorf("walking %s: %w", root, walkErr)
++		}
++		dcontext.GetLogger(ctx).Infof("scheduler LRU reconcile: discovered %d orphan blob links", blobCount)
++		return nil
++	}
++}
++
+ // errStopWalk is a sentinel returned from the Walk callback to stop the
+ // traversal on the first matching link file. Drivers may wrap the
+ // returned error so the surviving result is conveyed through a separate
+diff --git a/registry/proxy/scheduler/scheduler.go b/registry/proxy/scheduler/scheduler.go
+index 775fb24e..6802e2c2 100644
+--- a/registry/proxy/scheduler/scheduler.go
++++ b/registry/proxy/scheduler/scheduler.go
+@@ -42,13 +42,22 @@ const (
+ // schedulerEntry represents an entry in the scheduler
+ // fields are exported for serialization
+ type schedulerEntry struct {
+-	Key       string    `json:"Key"`
+-	Expiry    time.Time `json:"ExpiryData"`
+-	EntryType int       `json:"EntryType"`
++	Key        string    `json:"Key"`
++	Expiry     time.Time `json:"ExpiryData"`
++	LastAccess time.Time `json:"LastAccess,omitempty"`
++	EntryType  int       `json:"EntryType"`
+ 
+ 	timer *time.Timer
+ }
+ 
++// BlobCandidate is an immutable snapshot of an LRU candidate. Callers must
++// validate it again after acquiring EvictionLock because a concurrent cache
++// hit may have refreshed the entry in the meantime.
++type BlobCandidate struct {
++	Reference  reference.Canonical
++	LastAccess time.Time
++}
++
+ // New returns a new instance of the scheduler
+ func New(ctx context.Context, driver driver.StorageDriver, path string) *TTLExpirationScheduler {
+ 	return &TTLExpirationScheduler{
+@@ -101,9 +110,18 @@ type TTLExpirationScheduler struct {
+ 	// be skipped.
+ 	reconciled atomic.Bool
+ 
+-	indexDirty bool
+-	saveTimer  *time.Ticker
+-	doneChan   chan struct{}
++	indexDirty  bool
++	saveTimer   *time.Ticker
++	doneChan    chan struct{}
++	ttlDisabled bool
++}
++
++// DisableTTL keeps persisted legacy TTL entries from arming timers. This is
++// used by capacity-only LRU mode, where expiry is intentionally disabled.
++func (ttles *TTLExpirationScheduler) DisableTTL() {
++	ttles.Lock()
++	defer ttles.Unlock()
++	ttles.ttlDisabled = true
+ }
+ 
+ // OnBlobExpire is called when a scheduled blob's TTL expires
+@@ -146,6 +164,73 @@ func (ttles *TTLExpirationScheduler) AddBlob(blobRef reference.Canonical, ttl ti
+ 	return nil
+ }
+ 
++// TouchBlob records a blob cache access without arming a TTL timer.
++func (ttles *TTLExpirationScheduler) TouchBlob(blobRef reference.Canonical) error {
++	return ttles.TouchBlobAt(blobRef, time.Now())
++}
++
++// TouchBlobAt records a blob access at a supplied time. It is used during
++// bootstrap reconciliation to seed the LRU from link modification times.
++func (ttles *TTLExpirationScheduler) TouchBlobAt(blobRef reference.Canonical, at time.Time) error {
++	ttles.Lock()
++	defer ttles.Unlock()
++	if ttles.stopped {
++		return fmt.Errorf("scheduler not started")
++	}
++	ttles.track(blobRef, at, entryTypeBlob)
++	return nil
++}
++
++// TouchBlobIfAbsent records a blob only if no state was loaded for it.
++func (ttles *TTLExpirationScheduler) TouchBlobIfAbsent(blobRef reference.Canonical, at time.Time) (bool, error) {
++	ttles.Lock()
++	defer ttles.Unlock()
++	if ttles.stopped {
++		return false, fmt.Errorf("scheduler not started")
++	}
++	if _, present := ttles.entries[blobRef.String()]; present {
++		return false, nil
++	}
++	ttles.track(blobRef, at, entryTypeBlob)
++	return true, nil
++}
++
++// OldestBlobBefore returns the least recently accessed blob older than cutoff.
++func (ttles *TTLExpirationScheduler) OldestBlobBefore(cutoff time.Time) (*BlobCandidate, error) {
++	ttles.Lock()
++	defer ttles.Unlock()
++	var oldest *schedulerEntry
++	for _, entry := range ttles.entries {
++		if entry.EntryType != entryTypeBlob || entry.LastAccess.After(cutoff) {
++			continue
++		}
++		if oldest == nil || entry.LastAccess.Before(oldest.LastAccess) {
++			oldest = entry
++		}
++	}
++	if oldest == nil {
++		return nil, nil
++	}
++	ref, err := reference.Parse(oldest.Key)
++	if err != nil {
++		return nil, err
++	}
++	canonical, ok := ref.(reference.Canonical)
++	if !ok {
++		return nil, fmt.Errorf("unexpected LRU reference type: %T", ref)
++	}
++	return &BlobCandidate{Reference: canonical, LastAccess: oldest.LastAccess}, nil
++}
++
++// IsCurrent reports whether a candidate is still the same LRU entry after the
++// caller has acquired the per-digest eviction lock.
++func (ttles *TTLExpirationScheduler) IsCurrent(candidate *BlobCandidate) bool {
++	ttles.Lock()
++	defer ttles.Unlock()
++	entry, ok := ttles.entries[candidate.Reference.String()]
++	return ok && entry.EntryType == entryTypeBlob && entry.LastAccess.Equal(candidate.LastAccess)
++}
++
+ // AddManifest schedules a manifest cleanup after ttl expires
+ func (ttles *TTLExpirationScheduler) AddManifest(manifestRef reference.Canonical, ttl time.Duration) error {
+ 	ttles.Lock()
+@@ -308,7 +393,16 @@ func (ttles *TTLExpirationScheduler) Start() error {
+ 	// that any expiry that fires concurrently with reconcile cannot race
+ 	// against an unarmed entry.
+ 	for _, entry := range ttles.entries {
+-		entry.timer = ttles.startTimer(entry, time.Until(entry.Expiry))
++		if entry.LastAccess.IsZero() {
++			// Legacy state has no access timestamp. Treat it as hot at restart
++			// rather than evicting an unknown entry immediately.
++			entry.LastAccess = time.Now()
++		}
++		if ttles.ttlDisabled {
++			entry.Expiry = time.Time{}
++		} else if !entry.Expiry.IsZero() {
++			entry.timer = ttles.startTimer(entry, time.Until(entry.Expiry))
++		}
+ 	}
+ 
+ 	reconciler := ttles.onReconcile
+@@ -362,9 +456,10 @@ func (ttles *TTLExpirationScheduler) Start() error {
+ 
+ func (ttles *TTLExpirationScheduler) add(r reference.Reference, ttl time.Duration, eType int) {
+ 	entry := &schedulerEntry{
+-		Key:       r.String(),
+-		Expiry:    time.Now().Add(ttl),
+-		EntryType: eType,
++		Key:        r.String(),
++		Expiry:     time.Now().Add(ttl),
++		LastAccess: time.Now(),
++		EntryType:  eType,
+ 	}
+ 	dcontext.GetLogger(ttles.ctx).Infof("Adding new scheduler entry for %s with ttl=%s", entry.Key, time.Until(entry.Expiry))
+ 	if oldEntry, present := ttles.entries[entry.Key]; present && oldEntry.timer != nil {
+@@ -375,6 +470,15 @@ func (ttles *TTLExpirationScheduler) add(r reference.Reference, ttl time.Duratio
+ 	ttles.indexDirty = true
+ }
+ 
++func (ttles *TTLExpirationScheduler) track(r reference.Reference, at time.Time, eType int) {
++	entry := &schedulerEntry{Key: r.String(), LastAccess: at, EntryType: eType}
++	if oldEntry, present := ttles.entries[entry.Key]; present && oldEntry.timer != nil {
++		oldEntry.timer.Stop()
++	}
++	ttles.entries[entry.Key] = entry
++	ttles.indexDirty = true
++}
++
+ func (ttles *TTLExpirationScheduler) startTimer(entry *schedulerEntry, ttl time.Duration) *time.Timer {
+ 	return time.AfterFunc(ttl, func() {
+ 		// Resolve the callback under the lock, then release it so the
+@@ -427,7 +531,9 @@ func (ttles *TTLExpirationScheduler) Stop() error {
+ 	}
+ 
+ 	for _, entry := range ttles.entries {
+-		entry.timer.Stop()
++		if entry.timer != nil {
++			entry.timer.Stop()
++		}
+ 	}
+ 
+ 	close(ttles.doneChan)
+diff --git a/registry/proxy/scheduler/scheduler_test.go b/registry/proxy/scheduler/scheduler_test.go
+index da5062f2..3bd484c8 100644
+--- a/registry/proxy/scheduler/scheduler_test.go
++++ b/registry/proxy/scheduler/scheduler_test.go
+@@ -527,3 +527,37 @@ func TestCallbackCanReenterScheduler(t *testing.T) {
+ 		t.Fatalf("OnBlobExpire callback deadlocked")
+ 	}
+ }
++
++func TestLRUOldestCandidateRefreshAndValidation(t *testing.T) {
++	refs := testRefsN(t, 2)
++	s := New(dcontext.Background(), inmemory.New(), "/lru")
++	s.DisableTTL()
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer s.Stop()
++
++	now := time.Now()
++	if err := s.TouchBlobAt(refs[0], now.Add(-2*time.Hour)); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.TouchBlobAt(refs[1], now.Add(-time.Hour)); err != nil {
++		t.Fatal(err)
++	}
++	candidate, err := s.OldestBlobBefore(now.Add(-30 * time.Minute))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if candidate == nil || candidate.Reference.String() != refs[0].String() {
++		t.Fatalf("oldest candidate = %#v, want %s", candidate, refs[0])
++	}
++	if !s.IsCurrent(candidate) {
++		t.Fatal("fresh candidate must validate")
++	}
++	if err := s.TouchBlob(refs[0]); err != nil {
++		t.Fatal(err)
++	}
++	if s.IsCurrent(candidate) {
++		t.Fatal("candidate must be invalid after a concurrent cache hit")
++	}
++}
+diff --git a/registry/storage/driver/filesystem/diskusage_unix.go b/registry/storage/driver/filesystem/diskusage_unix.go
+new file mode 100644
+index 00000000..0ad5ef09
+--- /dev/null
++++ b/registry/storage/driver/filesystem/diskusage_unix.go
+@@ -0,0 +1,18 @@
++//go:build !windows
++
++package filesystem
++
++import "golang.org/x/sys/unix"
++
++// DiskUsage returns bytes used and bytes available to an unprivileged process.
++// Using Bavail mirrors df(1) and accounts for filesystem-reserved blocks.
++func (d *Driver) DiskUsage() (used, available uint64, err error) {
++	var stat unix.Statfs_t
++	if err := unix.Statfs(d.rootDirectory, &stat); err != nil {
++		return 0, 0, err
++	}
++	blockSize := uint64(stat.Bsize)
++	used = (stat.Blocks - stat.Bfree) * blockSize
++	available = stat.Bavail * blockSize
++	return used, available, nil
++}
+diff --git a/registry/storage/driver/filesystem/diskusage_windows.go b/registry/storage/driver/filesystem/diskusage_windows.go
+new file mode 100644
+index 00000000..37f2c72f
+--- /dev/null
++++ b/registry/storage/driver/filesystem/diskusage_windows.go
+@@ -0,0 +1,9 @@
++//go:build windows
++
++package filesystem
++
++import "fmt"
++
++func (d *Driver) DiskUsage() (used, available uint64, err error) {
++	return 0, 0, fmt.Errorf("filesystem disk usage is not supported on windows")
++}
+diff --git a/registry/storage/driver/filesystem/driver.go b/registry/storage/driver/filesystem/driver.go
+index c999db92..2e09697a 100644
+--- a/registry/storage/driver/filesystem/driver.go
++++ b/registry/storage/driver/filesystem/driver.go
+@@ -59,6 +59,7 @@ type baseEmbed struct {
+ // filesystem. All provided paths will be subpaths of the RootDirectory.
+ type Driver struct {
+ 	baseEmbed
++	rootDirectory string
+ }
+ 
+ // FromParameters constructs a new Driver with a given parameters map
+@@ -108,6 +109,7 @@ func New(params DriverParameters) *Driver {
+ 				StorageDriver: base.NewRegulator(fsDriver, params.MaxThreads),
+ 			},
+ 		},
++		rootDirectory: params.RootDirectory,
+ 	}
+ }
+ 
+diff --git a/registry/storage/driver/filesystem/driver_test.go b/registry/storage/driver/filesystem/driver_test.go
+index 312522b4..7b6879df 100644
+--- a/registry/storage/driver/filesystem/driver_test.go
++++ b/registry/storage/driver/filesystem/driver_test.go
+@@ -2,6 +2,7 @@ package filesystem
+ 
+ import (
+ 	"reflect"
++	"runtime"
+ 	"testing"
+ 
+ 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
+@@ -102,3 +103,17 @@ func TestFromParametersImpl(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestDiskUsage(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("DiskUsage is unsupported on windows")
++	}
++	d := New(DriverParameters{RootDirectory: t.TempDir(), MaxThreads: defaultMaxThreads})
++	used, available, err := d.DiskUsage()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if used+available == 0 {
++		t.Fatalf("invalid disk usage: used=%d available=%d", used, available)
++	}
++}

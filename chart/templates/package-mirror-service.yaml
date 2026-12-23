@@ -16,11 +16,6 @@ spec:
   {{- with $.Values.packageMirror.service.sessionAffinity }}
   sessionAffinity: {{ . }}
   {{- end }}
-  {{- if eq $.Values.packageMirror.service.sessionAffinity "ClientIP" }}
-  sessionAffinityConfig:
-    clientIP:
-      timeoutSeconds: {{ $.Values.packageMirror.service.sessionAffinityTimeoutSeconds }}
-  {{- end }}
   ports:
     - name: http
       port: {{ $.Values.packageMirror.service.port }}
@@ -28,7 +23,7 @@ spec:
       protocol: {{ .protocol }}
   selector:
     {{- include "buildkit-service.packageMirror.selectorLabels" $ | nindent 4 }}
-{{- end }}
+{{ end }}
 ---
 # git mirror Service. When git.standalone is true the git-cache runs in its own
 # Deployment (decoupled from the shared pod so its disk/OOM eviction no longer
@@ -43,7 +38,7 @@ metadata:
     app.kubernetes.io/component: {{ .Values.packageMirror.git.serviceName }}
 spec:
   type: {{ .Values.packageMirror.service.type }}
-  {{- with .Values.packageMirror.service.sessionAffinity }}
+  {{- with (default .Values.packageMirror.service.sessionAffinity .Values.packageMirror.git.sessionAffinity) }}
   sessionAffinity: {{ . }}
   {{- end }}
   ports:
@@ -52,15 +47,32 @@ spec:
       targetPort: {{ .Values.packageMirror.git.portName }}
       protocol: {{ .Values.packageMirror.git.protocol }}
   selector:
-    {{- if .Values.packageMirror.git.standalone }}
+    {{- if .Values.packageMirror.git.hashSharding.enabled }}
+    {{- include "buildkit-service.packageMirror.gitRouterSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: git-router
+    {{- else if .Values.packageMirror.git.standalone }}
     {{- include "buildkit-service.packageMirror.gitSelectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: git
     {{- else }}
     {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 4 }}
-    {{- end }}
-{{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray -}}
+    {{ end }}
+{{ $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray -}}
 {{- range $selectedMirrors }}
 {{- if .enabled }}
+{{- $targetServiceName := .serviceName -}}
+{{- if .shareWith -}}
+{{- $shareWith := .shareWith -}}
+{{- $foundOwner := false -}}
+{{- range $candidate := $selectedMirrors -}}
+{{- if eq $candidate.name $shareWith -}}
+{{- $targetServiceName = $candidate.serviceName -}}
+{{- $foundOwner = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $foundOwner -}}
+{{- fail (printf "registry mirror %s shares cache with unknown mirror %s" .name .shareWith) -}}
+{{- end -}}
+{{- end -}}
 ---
 apiVersion: v1
 kind: Service
@@ -82,8 +94,8 @@ spec:
       protocol: {{ $.Values.packageMirror.registry.protocol }}
   selector:
     {{- include "buildkit-service.packageMirror.registrySelectorLabels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ .serviceName }}
-{{- if $.Values.packageMirror.registry.cacheMetrics.enabled }}
+    app.kubernetes.io/component: {{ $targetServiceName }}
+{{ if and $.Values.packageMirror.registry.cacheMetrics.enabled (not .shareWith) }}
 ---
 # Headless metrics service: resolves to every replica's pod IP so the
 # metrics-aggregator can scrape and sum each replica's Distribution request
@@ -110,9 +122,9 @@ spec:
   selector:
     {{- include "buildkit-service.packageMirror.registrySelectorLabels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ .serviceName }}
-{{- end }}
-{{- end }}
-{{- end }}
+{{ end }}
+{{ end }}
+{{ end }}
 {{- if .Values.packageMirror.metrics.enabled }}
 ---
 apiVersion: v1
@@ -132,6 +144,6 @@ spec:
       protocol: {{ .Values.packageMirror.metrics.protocol }}
   selector:
     {{- include "buildkit-service.packageMirror.selectorLabels" . | nindent 4 }}
-{{- end }}
+{{ end }}
 
 {{- end }}

@@ -1,4 +1,28 @@
 {{- if .Values.packageMirror.enabled }}
+{{- $p0 := default dict .Values.packageMirror.p0 }}
+{{- range $flag := list "aptOriginRetry" "pipReadRetry" "npmMetadataRetry" }}
+{{- if and (hasKey $p0 $flag) (not (kindIs "bool" (get $p0 $flag))) }}
+{{- fail (printf "packageMirror.p0.%s must be a boolean" $flag) }}
+{{- end }}
+{{- end }}
+{{- $pipRetry := default false $p0.pipReadRetry }}
+{{- $npmRetry := default false $p0.npmMetadataRetry }}
+{{- if and $npmRetry (or (eq (int .Values.packageMirror.npm.port) 14873) (eq (int .Values.packageMirror.npm.metricsPort) 14873)) }}
+{{- fail "npm metadata retry requires loopback port 14873" }}
+{{- end }}
+{{- $aptRetry := default false $p0.aptOriginRetry }}
+{{- $aptOrigin := .Values.packageMirror.aptYum.env.aptMirror }}
+{{- $security := printf "%s/ubuntu" $aptOrigin }}
+{{- if $aptRetry }}
+{{- $aptOrigin = "http://127.0.0.1:18081" }}
+{{- $security = "http://127.0.0.1:18081/ubusec" }}
+{{- $backups := default dict $p0.aptBackups }}
+{{- range $name := list "debian" "ubuntu" "ubusec" }}
+{{- if not (regexMatch "^https://[a-zA-Z0-9.-]+/[a-zA-Z0-9._/-]+$" (get $backups $name | toString)) }}
+{{- fail (printf "missing or invalid HTTPS packageMirror.p0.aptBackups.%s" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,6 +31,10 @@ metadata:
   labels:
     {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
 data:
+{{- if $aptRetry }}
+  apt-origin.py: |
+{{ .Files.Get "files/apt-origin.py" | indent 4 }}
+{{- end }}
   # apt-cacher-ng's built-in Remap-debrep/Remap-uburep rules read these backend
   # files. Override them so Debian/Ubuntu traffic always goes to the configured
   # domestic mirror instead of the package's large built-in mirror list, whose
@@ -14,9 +42,9 @@ data:
   # traffic. Ubuntu security uses a distinct security.ubuntu.com/ubuntu prefix
   # in proxy-mode apt requests, so map that host prefix explicitly below.
   backends_debian: |
-    {{ .Values.packageMirror.aptYum.env.aptMirror }}/debian/
+    {{ $aptOrigin }}/debian/
   backends_ubuntu: |
-    {{ .Values.packageMirror.aptYum.env.aptMirror }}/ubuntu/
+    {{ $aptOrigin }}/ubuntu/
 
   # verdaccio configuration: a transparent npm proxy that caches the upstream
   # registry. Anonymous read access is allowed; publishing is disabled.
@@ -52,10 +80,254 @@ data:
         enabled: true
     log:
       type: stdout
-      format: pretty
-      level: info
+      # The npm wrapper consumes these structured lines in memory and exposes
+      # counters on localhost; no high-volume access-log file is retained.
+      format: json
+      level: http
     listen:
+{{- if $npmRetry }}
+      - 127.0.0.1:14873
+{{- else }}
       - 0.0.0.0:{{ .Values.packageMirror.npm.port }}
+{{- end }}
+
+  # Gunicorn application wrapper for Proxpi. It observes Proxpi's own index and
+  # file-cache decisions, so a recursive cold download is counted once as a
+  # miss even though the final cache lookup succeeds after the download.
+  proxpi_metrics_app.py: |
+    """Proxpi app with dependency-free Prometheus request/cache metrics."""
+    import threading
+
+    import flask
+    from proxpi import server
+{{- if $pipRetry }}
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
+    # Proxpi 1.3 shares this requests session across index and file caches.
+    # Retry once before handing a response to the streaming consumer. Do not
+    # retry read timeouts, authentication, throttling, or partial downloads.
+    def _configure_downloads(session):
+      class DownloadRetry(Retry):
+        def is_retry(self, method, status_code, has_retry_after=False):
+          # A server-specified delay must not be bypassed or block a request thread.
+          return not has_retry_after and super().is_retry(method, status_code, False)
+
+      policy = DownloadRetry(
+        total=1, connect=1, read=0, other=0, status=1,
+        allowed_methods=frozenset(("GET", "HEAD")),
+        status_forcelist=(500, 502, 503, 504), raise_on_status=False,
+        respect_retry_after_header=False,
+      )
+      for scheme in ("http://", "https://"):
+        session.mount(scheme, HTTPAdapter(max_retries=policy))
+
+    _configure_downloads(server.cache.root_cache.session)
+{{- end }}
+
+    app = server.app
+    _lock = threading.Lock()
+    _requests = 0
+    _failures = 0
+    _statuses = {}
+    _hits = 0
+    _misses = 0
+
+
+    def _mark_cache(miss):
+      if flask.has_request_context():
+        flask.g.proxpi_cache_observed = True
+        if miss:
+          flask.g.proxpi_cache_miss = True
+
+
+    def _instrument_stats(stats):
+      original_hit = stats.add_hit
+      original_miss = stats.add_miss
+
+      def add_hit(*args, **kwargs):
+        _mark_cache(False)
+        return original_hit(*args, **kwargs)
+
+      def add_miss(*args, **kwargs):
+        _mark_cache(True)
+        return original_miss(*args, **kwargs)
+
+      stats.add_hit = add_hit
+      stats.add_miss = add_miss
+
+
+    _seen_stats = set()
+    for _cache in [server.cache.root_cache, server.cache.file_cache, *server.cache.extra_caches]:
+      _stats = getattr(_cache, "_stats", None)
+      if _stats is not None and id(_stats) not in _seen_stats:
+        _instrument_stats(_stats)
+        _seen_stats.add(id(_stats))
+
+
+    @app.before_request
+    def _metrics_before_request():
+      flask.g.proxpi_cache_observed = False
+      flask.g.proxpi_cache_miss = False
+
+
+    @app.after_request
+    def _metrics_after_request(response):
+      global _requests, _failures, _hits, _misses
+      if flask.request.path in {"/health", "/metrics"}:
+        return response
+      status = int(response.status_code)
+      with _lock:
+        _requests += 1
+        _statuses[status] = _statuses.get(status, 0) + 1
+        if status >= 500:
+          _failures += 1
+        if getattr(flask.g, "proxpi_cache_observed", False):
+          if getattr(flask.g, "proxpi_cache_miss", False):
+            _misses += 1
+          else:
+            _hits += 1
+      return response
+
+
+    @app.get("/metrics")
+    def _metrics():
+      with _lock:
+        requests = _requests
+        failures = _failures
+        statuses = dict(_statuses)
+        hits = _hits
+        misses = _misses
+      lines = [
+        '# TYPE package_mirror_requests_total counter',
+        'package_mirror_requests_total{backend="pip"} %d' % requests,
+        '# TYPE package_mirror_failed_requests_total counter',
+        'package_mirror_failed_requests_total{backend="pip"} %d' % failures,
+        '# TYPE package_mirror_cache_hits_total counter',
+        'package_mirror_cache_hits_total{backend="pip"} %d' % hits,
+        '# TYPE package_mirror_cache_misses_total counter',
+        'package_mirror_cache_misses_total{backend="pip"} %d' % misses,
+      ]
+      for status in sorted(statuses):
+        lines.append('package_mirror_responses_total{backend="pip",code="%d"} %d' % (status, statuses[status]))
+      return flask.Response("\n".join(lines) + "\n", mimetype="text/plain")
+
+  # Verdaccio wrapper: parses its structured stdout stream without retaining a
+  # growing access-log file. Incoming request lines are exact once-per-request;
+  # the known duplicate completion lines are de-duplicated within 50ms.
+  npm-metrics-wrapper.js: |
+    'use strict';
+
+    const { spawn } = require('child_process');
+    const http = require('http');
+    const readline = require('readline');
+
+    const metricsPort = Number(process.env.NPM_METRICS_PORT || '4874');
+    const counters = { requests: 0, failures: 0, upstream: 0 };
+    const statuses = new Map();
+    const recentCompletions = new Map();
+
+    function excluded(url) {
+      return url === '/-/ping' || url === '/metrics' || url === '/healthz';
+    }
+
+    function parseLine(line) {
+      process.stdout.write(line + '\n');
+      let event;
+      try { event = JSON.parse(line); } catch (_) { return; }
+      if (event.level === 30 && event.sub === 'in' && event.req && !excluded(event.req.url)) {
+        counters.requests += 1;
+        return;
+      }
+      if (event.level === 30 && !event.sub && event.method && event.uri &&
+          typeof event.msg === 'string' && event.msg.startsWith('making request:')) {
+        counters.upstream += 1;
+        return;
+      }
+      if (event.level !== 25 || event.sub !== 'in' || !event.request || excluded(event.request.url)) return;
+      const bytes = event.bytes || {};
+      const signature = [event.request.method, event.request.url, event.status,
+        bytes.in || 0, bytes.out || 0, event.remoteIP || ''].join('|');
+      const now = Number(event.time || Date.now());
+      const previous = recentCompletions.get(signature) || 0;
+      recentCompletions.set(signature, now);
+      if (now - previous <= 50) return;
+      const status = Number(event.status || 0);
+      statuses.set(status, (statuses.get(status) || 0) + 1);
+      if (status >= 500) counters.failures += 1;
+      if (recentCompletions.size > 4096) {
+        for (const [key, timestamp] of recentCompletions) {
+          if (now - timestamp > 60000) recentCompletions.delete(key);
+        }
+      }
+    }
+
+    const child = spawn('/usr/local/bin/verdaccio', ['--config', '/verdaccio/conf/config.yaml'], {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    readline.createInterface({ input: child.stdout }).on('line', parseLine);
+    child.stderr.on('data', (chunk) => process.stderr.write(chunk));
+
+    function render() {
+      const misses = Math.min(counters.requests, counters.upstream);
+      const hits = Math.max(counters.requests - misses, 0);
+      const lines = [
+        '# TYPE package_mirror_requests_total counter',
+        `package_mirror_requests_total{backend="npm"} ${counters.requests}`,
+        '# TYPE package_mirror_failed_requests_total counter',
+        `package_mirror_failed_requests_total{backend="npm"} ${counters.failures}`,
+        '# TYPE package_mirror_cache_hits_total counter',
+        `package_mirror_cache_hits_total{backend="npm"} ${hits}`,
+        '# TYPE package_mirror_cache_misses_total counter',
+        `package_mirror_cache_misses_total{backend="npm"} ${misses}`,
+        '# TYPE package_mirror_upstream_requests_total counter',
+        `package_mirror_upstream_requests_total{backend="npm"} ${counters.upstream}`,
+      ];
+      for (const [status, count] of [...statuses.entries()].sort((a, b) => a[0] - b[0])) {
+        lines.push(`package_mirror_responses_total{backend="npm",code="${status}"} ${count}`);
+      }
+      return lines.join('\n') + '\n';
+    }
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/metrics') {
+        const body = render();
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found\n');
+    });
+    server.listen(metricsPort, '127.0.0.1');
+
+{{- if $npmRetry }}
+{{ .Files.Get "files/npm-read-retry.js" | indent 4 }}
+    const front = metadataFront(http, 14873);
+    front.listen({{ int .Values.packageMirror.npm.port }}, '0.0.0.0');
+{{- end }}
+
+    let stopping = false;
+    function stop(signal) {
+      if (stopping) return;
+      stopping = true;
+{{- if $npmRetry }}
+      front.close();
+{{- end }}
+      server.close();
+      child.kill(signal);
+      setTimeout(() => child.kill('SIGKILL'), 10000).unref();
+    }
+    process.on('SIGTERM', () => stop('SIGTERM'));
+    process.on('SIGINT', () => stop('SIGINT'));
+    child.on('exit', (code, signal) => {
+{{- if $npmRetry }}
+      front.close();
+{{- end }}
+      server.close();
+      process.exitCode = code === null ? (signal ? 1 : 0) : code;
+    });
 
   # Supplemental apt-cacher-ng configuration. apt-cacher-ng serves both apt and
   # yum/dnf clients on the same port. It is used as a forward HTTP proxy; the
@@ -82,11 +354,8 @@ data:
     # apt update and yum makecache can otherwise race on volatile repository
     # metadata such as dists/*/Packages.xz and repodata/*.sqlite.bz2, causing
     # truncated transfers while package payload files remain safe to cache.
-    DontCacheRequested: {{ .Values.packageMirror.aptYum.serviceName }}(\.{{ include "buildkit-service.packageMirror.namespace" . }}(\.svc(\.cluster\.local)?)?)?/
-    # Exclude metadata after remapping. In acng 3.7.5, request-side bypass
-    # can forward the client Host alongside the remapped upstream Host.
-    DontCacheResolved: .*InRelease$ .*Release$ .*Release\.gpg$ .*dists/.*/(Packages|Sources|Contents|Translation-[^/]*)(\.(gz|xz|bz2|lzma|zst))?$ .*repodata/.* .*APKINDEX\.tar\.gz$
-    Remap-ubusec: security.ubuntu.com/ubuntu ; {{ .Values.packageMirror.aptYum.env.aptMirror }}/ubuntu
+    DontCacheRequested: {{ .Values.packageMirror.aptYum.serviceName }}(\.{{ include "buildkit-service.packageMirror.namespace" . }}(\.svc(\.cluster\.local)?)?)?/ .*InRelease$ .*Release$ .*Release\.gpg$ .*dists/.*/(Packages|Sources|Contents|Translation-[^/]*)(\.(gz|xz|bz2|lzma|zst))?$ .*repodata/.* .*APKINDEX\.tar\.gz$
+    Remap-ubusec: security.ubuntu.com/ubuntu ; {{ $security }}
     Remap-centos: /centos ; {{ .Values.packageMirror.aptYum.env.centosMirror }}
     Remap-epel: /epel ; {{ .Values.packageMirror.aptYum.env.epelMirror }}
     Remap-fedora: /fedora ; {{ .Values.packageMirror.aptYum.env.fedoraMirror }}
@@ -114,15 +383,14 @@ data:
     PORT = int(os.environ.get("METRICS_PORT", "9090"))
     PIP_PORT = os.environ.get("PIP_PORT", "5000")
     NPM_PORT = os.environ.get("NPM_PORT", "4873")
+    NPM_METRICS_PORT = os.environ.get("NPM_METRICS_PORT", "4874")
     APT_PORT = os.environ.get("APT_PORT", "3142")
-    GIT_PORT = os.environ.get("GIT_PORT", "8080")
 
     # name, cache subdir, health url
     BACKENDS = [
         ("pip", "proxpi", "http://127.0.0.1:%s/health" % PIP_PORT),
         ("npm", "verdaccio", "http://127.0.0.1:%s/-/ping" % NPM_PORT),
         ("apt-yum", "apt-cacher-ng", "http://127.0.0.1:%s/acng-report.html" % APT_PORT),
-        ("git", "git-mirror", "http://127.0.0.1:%s/healthz" % GIT_PORT),
     ]
     # apt-cacher-ng access log (LogDir points into the shared cache volume).
     # Lines look like: epoch|I|bytes|client|path (I = fetched from upstream)
@@ -141,6 +409,15 @@ data:
                 return (1 if getattr(r, "status", 200) < 500 else 0), body
         except Exception:
             return 0, ""
+
+
+    def metric_lines(url):
+        """Return valid samples from a colocated backend exporter."""
+        up, body = probe(url)
+        if not up:
+            return []
+        return [line for line in body.splitlines()
+                if line and not line.startswith("#")]
 
 
     def dir_stats(subdir):
@@ -173,39 +450,47 @@ data:
 
 
     def parse_apt():
-        """Aggregate acng access-log counters (cached with the dir-stats TTL).
+        """Aggregate apt/yum and apk counters from the acng access log.
 
-        Every served request logs an O line; upstream fetches log an I line, so
-        misses = I lines and hits = O lines - I lines. Byte counters give the
-        transfer-level view (out = to clients, in = from upstream).
+        O is a successful client response, I is an upstream transfer, and E is
+        an acng request error. Alpine paths are separated so apk no longer
+        inherits apt/yum traffic counters.
         """
         now = time.time()
         cached = _DIR_CACHE.get("__apt_log__")
         if cached and now - cached[0] < _DIR_TTL:
             return cached[1]
         parsed = 0
-        reqs = misses = bytes_in = bytes_out = 0
+        counters = {
+            "apt-yum": {"out": 0, "misses": 0, "errors": 0, "bytes_in": 0, "bytes_out": 0},
+            "apk": {"out": 0, "misses": 0, "errors": 0, "bytes_in": 0, "bytes_out": 0},
+        }
         try:
             with open(APT_LOG, "r", errors="replace") as f:
                 for line in f:
-                    parts = line.split("|", 3)
-                    if len(parts) < 3:
+                    parts = line.rstrip("\n").split("|", 4)
+                    if len(parts) < 5:
                         continue
                     try:
                         size = int(parts[2])
                     except ValueError:
                         continue
+                    path = parts[4].lower()
+                    backend = "apk" if ("/alpine/" in path or path.endswith(".apk") or
+                                        "apkindex" in path) else "apt-yum"
+                    values = counters[backend]
                     if parts[1] == "O":
-                        reqs += 1
-                        bytes_out += size
+                        values["out"] += 1
+                        values["bytes_out"] += size
                     elif parts[1] == "I":
-                        misses += 1
-                        bytes_in += size
+                        values["misses"] += 1
+                        values["bytes_in"] += size
+                    elif parts[1] == "E":
+                        values["errors"] += 1
             parsed = 1
         except OSError:
             pass
-        hits = max(reqs - misses, 0)
-        result = (parsed, hits, misses, bytes_in, bytes_out)
+        result = (parsed, counters)
         _DIR_CACHE["__apt_log__"] = (now, result)
         return result
 
@@ -229,30 +514,37 @@ data:
             out.append('package_mirror_cache_used_bytes{backend="%s"} %d' % (name, total))
             out.append('package_mirror_cache_total_bytes{backend="%s"} %d' % (name, cache_capacity(subdir)))
 
-        parsed, hits, misses, bytes_in, bytes_out = parse_apt()
-        out.append("# HELP package_mirror_apt_cache_hits Requests served from cache (access-log O lines minus I lines).")
-        out.append("# TYPE package_mirror_apt_cache_hits counter")
-        out.append("package_mirror_apt_cache_hits %d" % hits)
-        out.append("# HELP package_mirror_apt_cache_misses Requests fetched from upstream (access-log I lines).")
-        out.append("# TYPE package_mirror_apt_cache_misses counter")
-        out.append("package_mirror_apt_cache_misses %d" % misses)
-        out.append("# HELP package_mirror_apt_bytes_out_total Bytes served to clients per the acng access log.")
-        out.append("# TYPE package_mirror_apt_bytes_out_total counter")
-        out.append("package_mirror_apt_bytes_out_total %d" % bytes_out)
-        out.append("# HELP package_mirror_apt_bytes_in_total Bytes fetched from upstream per the acng access log.")
-        out.append("# TYPE package_mirror_apt_bytes_in_total counter")
-        out.append("package_mirror_apt_bytes_in_total %d" % bytes_in)
+        parsed, apt_counters = parse_apt()
+        out.append("# HELP package_mirror_cache_hits_total Requests served without an upstream transfer.")
+        out.append("# TYPE package_mirror_cache_hits_total counter")
+        out.append("# HELP package_mirror_cache_misses_total Upstream transfers made for client requests.")
+        out.append("# TYPE package_mirror_cache_misses_total counter")
+        out.append("# HELP package_mirror_requests_total Client requests per backend.")
+        out.append("# TYPE package_mirror_requests_total counter")
+        out.append("# HELP package_mirror_failed_requests_total Backend request errors (5xx where available).")
+        out.append("# TYPE package_mirror_failed_requests_total counter")
+        out.append("# HELP package_mirror_bytes_out_total Bytes served to clients.")
+        out.append("# TYPE package_mirror_bytes_out_total counter")
+        out.append("# HELP package_mirror_bytes_in_total Bytes fetched from upstream.")
+        out.append("# TYPE package_mirror_bytes_in_total counter")
+        if parsed:
+            for backend in ("apt-yum", "apk"):
+                values = apt_counters[backend]
+                hits = max(values["out"] - values["misses"], 0)
+                requests = values["out"] + values["errors"]
+                out.append('package_mirror_cache_hits_total{backend="%s"} %d' % (backend, hits))
+                out.append('package_mirror_cache_misses_total{backend="%s"} %d' % (backend, values["misses"]))
+                out.append('package_mirror_requests_total{backend="%s"} %d' % (backend, requests))
+                out.append('package_mirror_failed_requests_total{backend="%s"} %d' % (backend, values["errors"]))
+                out.append('package_mirror_bytes_out_total{backend="%s"} %d' % (backend, values["bytes_out"]))
+                out.append('package_mirror_bytes_in_total{backend="%s"} %d' % (backend, values["bytes_in"]))
         out.append("# HELP package_mirror_apt_report_parsed Whether the apt-cacher-ng access log was readable (1=yes).")
         out.append("# TYPE package_mirror_apt_report_parsed gauge")
         out.append("package_mirror_apt_report_parsed %d" % parsed)
 
-        # Request totals. apt-cacher-ng exposes real hit/miss counters, so its
-        # request total is hits+misses. Other backends do not expose native
-        # counters here; their request totals are reported by their own systems.
-        out.append("# HELP package_mirror_requests_total Requests served per backend (best effort).")
-        out.append("# TYPE package_mirror_requests_total counter")
-        if parsed:
-            out.append('package_mirror_requests_total{backend="apt-yum"} %d' % (hits + misses))
+        # Merge exact in-process counters from Proxpi and the Verdaccio wrapper.
+        out.extend(metric_lines("http://127.0.0.1:%s/metrics" % PIP_PORT))
+        out.extend(metric_lines("http://127.0.0.1:%s/metrics" % NPM_METRICS_PORT))
 
         return "\n".join(out) + "\n"
 
@@ -345,8 +637,13 @@ data:
           if not os.path.isfile(full):
             continue
           total += st.st_size
-          if now - st.st_mtime >= MIN_AGE:
-            files.append((st.st_mtime, full, st.st_size))
+          # Reads update atime (usually with relatime semantics), whereas mtime
+          # is only the insertion/write time. max(atime, mtime) therefore gives
+          # a bounded-write LRU signal while still behaving correctly on a
+          # freshly-written file or a filesystem with coarse atime updates.
+          last_access = max(st.st_atime, st.st_mtime)
+          if now - last_access >= MIN_AGE:
+            files.append((last_access, full, st.st_size))
       return total, files
 
 
@@ -408,5 +705,87 @@ data:
   # report registry_mirror cache used/total bytes from the registry data volume.
   dir-size-exporter.py: |
 {{ include "buildkit-service.dirSizeExporterScript" . | indent 4 }}
+
+  {{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+  {{- $mirrorNamespace := include "buildkit-service.packageMirror.namespace" . }}
+  {{- range $selectedMirrors }}
+  {{- if and .enabled (not .shareWith) }}
+  {{- $ownerName := .name }}
+  {{- $sharedMirrors := list }}
+  {{- range $candidate := $selectedMirrors }}
+  {{- if eq $candidate.shareWith $ownerName }}
+  {{- $sharedMirrors = append $sharedMirrors $candidate }}
+  {{- end }}
+  {{- end }}
+  # Docker Distribution pull-through cache configuration for {{ .remoteUrl }}.
+  registry-{{ .name }}-config.yml: |
+    version: 0.1
+    log:
+      level: {{ $.Values.packageMirror.registry.env.logLevel | quote }}
+    storage:
+      cache:
+        blobdescriptor: inmemory
+        blobdescriptorsize: {{ int $.Values.packageMirror.registry.env.blobDescriptorSize }}
+      delete:
+        enabled: {{ $.Values.packageMirror.registry.env.deleteEnabled }}
+      filesystem:
+        rootdirectory: /var/lib/registry
+        maxthreads: {{ int $.Values.packageMirror.registry.env.filesystemMaxThreads }}
+    http:
+      addr: {{ printf "0.0.0.0:%d" (int .port) | quote }}
+      debug:
+        addr: {{ printf "0.0.0.0:%d" (int .debugPort) | quote }}
+        prometheus:
+          enabled: true
+          path: /metrics
+    proxy:
+      remoteurl: {{ .remoteUrl | quote }}
+      {{- if gt (len $sharedMirrors) 0 }}
+      # Select the source ACR from the mirror Service Host. The primary
+      # repository metadata stays unprefixed so the existing cache remains
+      # valid; additional upstreams use isolated metadata namespaces while
+      # sharing Distribution's global digest-addressed blob store.
+      hosts:
+        {{- list .serviceName (printf "%s.%s" .serviceName $mirrorNamespace) (printf "%s.%s.svc" .serviceName $mirrorNamespace) (printf "%s.%s.svc.cluster.local" .serviceName $mirrorNamespace) | toYaml | nindent 8 }}
+      stricthosts: true
+      upstreams:
+        {{- range $sharedMirrors }}
+        - name: {{ .name | quote }}
+          hosts:
+            {{- list .serviceName (printf "%s.%s" .serviceName $mirrorNamespace) (printf "%s.%s.svc" .serviceName $mirrorNamespace) (printf "%s.%s.svc.cluster.local" .serviceName $mirrorNamespace) | toYaml | nindent 12 }}
+          remoteurl: {{ .remoteUrl | quote }}
+          namespace: {{ .cacheNamespace | quote }}
+          {{- with (default $.Values.packageMirror.registry.env.proxyUsername .proxyUsername) }}
+          username: {{ . | quote }}
+          {{- end }}
+          {{- with (default $.Values.packageMirror.registry.env.proxyPassword .proxyPassword) }}
+          password: {{ . | quote }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+      # Honored by Distribution v3+ only; registry 2.8.x hardcodes 168h.
+      ttl: {{ ternary "0s" $.Values.packageMirror.registry.env.ttl (.lru.enabled | default false) | quote }}
+      {{- if (.lru.enabled | default false) }}
+      lru:
+        enabled: true
+        lowwatermark: {{ default 0.80 .lru.lowWatermark }}
+        highwatermark: {{ default 0.90 .lru.highWatermark }}
+        hardwatermark: {{ default 0.95 .lru.hardWatermark }}
+        interval: {{ default "30s" .lru.interval | quote }}
+        minage: {{ default "5m" .lru.minAge | quote }}
+      {{- end }}
+      {{- with (default $.Values.packageMirror.registry.env.proxyUsername .proxyUsername) }}
+      username: {{ . | quote }}
+      {{- end }}
+      {{- with (default $.Values.packageMirror.registry.env.proxyPassword .proxyPassword) }}
+      password: {{ . | quote }}
+      {{- end }}
+    health:
+      storagedriver:
+        enabled: true
+        interval: 10s
+        threshold: 3
+  {{- end }}
+  {{- end }}
 
 {{- end }}

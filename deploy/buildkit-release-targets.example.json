@@ -1,0 +1,42 @@
+{
+  "staging": {
+    "kubeconfig": "/etc/buildkit-release/kubeconfigs/staging.yaml",
+    "namespace": "buildkit-service",
+    "helm_release": "buildkit-service",
+    "values_files": [
+      "/etc/buildkit-release/values/common.yaml",
+      "/etc/buildkit-release/values/staging.yaml"
+    ],
+    "drain_metrics_url": "https://builds.staging.example.com/metrics",
+    "health_url": "https://builds.staging.example.com/healthz",
+    "deploy_enabled": false,
+    "full_test": {
+      "default_mode": "default_mode",
+      "routed_mode": "",
+      "api_url": "https://builds.staging.example.com",
+      "api_token_file": "/etc/buildkit-release/buildctl-daemon-token",
+      "image_repository": "registry.example.com/team/release-smoke",
+      "base_image": "docker.io/library/ubuntu:24.04"
+    }
+  },
+  "production": {
+    "kubeconfig": "/etc/buildkit-release/kubeconfigs/production.yaml",
+    "namespace": "buildkit-service",
+    "helm_release": "buildkit-service",
+    "values_files": [
+      "/etc/buildkit-release/values/common.yaml",
+      "/etc/buildkit-release/values/production.yaml"
+    ],
+    "drain_metrics_url": "https://builds.production.example.com/metrics",
+    "health_url": "https://builds.production.example.com/healthz",
+    "deploy_enabled": false,
+    "full_test": {
+      "default_mode": "default_mode",
+      "routed_mode": "",
+      "api_url": "https://builds.production.example.com",
+      "api_token_file": "/etc/buildkit-release/buildctl-daemon-token",
+      "image_repository": "registry.example.com/team/release-smoke",
+      "base_image": "docker.io/library/ubuntu:24.04"
+    }
+  }
+}

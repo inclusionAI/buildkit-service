@@ -4,15 +4,26 @@
 # crashes under concurrency ("*** buffer overflow detected ***", SIGSEGV 139).
 # Debian trixie ships apt-cacher-ng 3.7.5+ with those crash fixes.
 #
-# Build & push:
-#   docker build -t <registry>/<namespace>/apt-cacher-ng:3.7.5 chart/images/apt-cacher-ng
-#   docker push <registry>/<namespace>/apt-cacher-ng:3.7.5
-# Then set aptYum.image.repository/tag in values.yaml accordingly.
-ARG BASE_IMAGE=debian:trixie-slim
-FROM ${BASE_IMAGE}
+# Rebuild only the Debian package. Keep toolchains out of the runtime image.
+FROM debian:trixie-slim AS patched
+WORKDIR /src
+COPY header.patch /src/
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends build-essential dpkg-dev patch \
+    && apt-get build-dep -y --no-install-recommends apt-cacher-ng \
+    && apt-get source apt-cacher-ng=3.7.5-1 \
+    && cd apt-cacher-ng-3.7.5 \
+    && patch --fuzz=0 -p1 < ../header.patch \
+    && dpkg-buildpackage -B -us -uc \
+    && cp ../apt-cacher-ng_*.deb /patched.deb
 
+FROM debian:trixie-slim
+
+COPY --from=patched /patched.deb /patched.deb
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends apt-cacher-ng ca-certificates \
+    && apt-get install -y --no-install-recommends /patched.deb ca-certificates \
+    && rm /patched.deb \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/cache/apt-cacher-ng /var/log/apt-cacher-ng \
     && chown -R apt-cacher-ng:apt-cacher-ng /var/cache/apt-cacher-ng /var/log/apt-cacher-ng

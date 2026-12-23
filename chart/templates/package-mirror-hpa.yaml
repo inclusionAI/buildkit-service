@@ -1,13 +1,6 @@
-{{- $autoscaling := .Values.packageMirror.autoscaling | default dict -}}
-{{- if and .Values.packageMirror.enabled (get $autoscaling "enabled") }}
-{{- $minReplicas := int (get $autoscaling "minReplicas") -}}
-{{- $maxReplicas := int (get $autoscaling "maxReplicas") -}}
-{{- if lt $minReplicas 1 -}}
-{{- fail "packageMirror.autoscaling.minReplicas must be at least 1" -}}
-{{- end -}}
-{{- if gt $minReplicas $maxReplicas -}}
-{{- fail "packageMirror.autoscaling.minReplicas must not exceed maxReplicas" -}}
-{{- end -}}
+{{- if .Values.packageMirror.enabled }}
+{{- $main := .Values.packageMirror.autoscaling | default dict }}
+{{- if $main.enabled }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -20,51 +13,115 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: {{ include "buildkit-service.packageMirror.fullname" . }}
-  minReplicas: {{ $minReplicas }}
-  maxReplicas: {{ $maxReplicas }}
+  minReplicas: {{ $main.minReplicas }}
+  maxReplicas: {{ $main.maxReplicas }}
   behavior:
-    {{- toYaml (get $autoscaling "behavior") | nindent 4 }}
+    {{- toYaml $main.behavior | nindent 4 }}
+  metrics:
+    {{- range $main.metrics }}
+    - type: ContainerResource
+      containerResource:
+        name: cpu
+        container: {{ .container }}
+        target:
+          type: AverageValue
+          averageValue: {{ .averageValue }}
+    {{- end }}
+{{- end }}
+
+{{- $git := .Values.packageMirror.git.autoscaling | default dict }}
+{{- if and .Values.packageMirror.git.standalone (not .Values.packageMirror.git.hashSharding.enabled) $git.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "buildkit-service.packageMirror.gitFullname" . }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "buildkit-service.packageMirror.gitFullname" . }}
+  minReplicas: {{ $git.minReplicas }}
+  maxReplicas: {{ $git.maxReplicas }}
+  behavior:
+    {{- toYaml $git.behavior | nindent 4 }}
   metrics:
     - type: ContainerResource
       containerResource:
         name: cpu
-        container: pip
-        target:
-          type: Utilization
-          averageUtilization: {{ .Values.packageMirror.autoscaling.metrics.pip.cpu.averageUtilization }}
-    - type: ContainerResource
-      containerResource:
-        name: memory
-        container: pip
+        container: git
         target:
           type: AverageValue
-          averageValue: {{ .Values.packageMirror.autoscaling.metrics.pip.memory.averageValue }}
+          averageValue: {{ $git.averageValue }}
+{{- end }}
+
+{{- $maven := .Values.packageMirror.maven | default dict }}
+{{- $mavenAutoscaling := $maven.autoscaling | default dict }}
+{{- if and ($maven.enabled | default false) ($mavenAutoscaling.enabled | default false) }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" . }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maven
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ include "buildkit-service.packageMirror.mavenFullname" . }}
+  minReplicas: {{ $mavenAutoscaling.minReplicas }}
+  maxReplicas: {{ $mavenAutoscaling.maxReplicas }}
+  behavior:
+    {{- toYaml $mavenAutoscaling.behavior | nindent 4 }}
+  metrics:
     - type: ContainerResource
       containerResource:
         name: cpu
-        container: npm
-        target:
-          type: Utilization
-          averageUtilization: {{ .Values.packageMirror.autoscaling.metrics.npm.cpu.averageUtilization }}
-    - type: ContainerResource
-      containerResource:
-        name: memory
-        container: npm
+        container: maven
         target:
           type: AverageValue
-          averageValue: {{ .Values.packageMirror.autoscaling.metrics.npm.memory.averageValue }}
+          averageValue: {{ $mavenAutoscaling.averageValue }}
+{{- end }}
+
+{{- $selectedMirrors := include "buildkit-service.packageMirror.selectedRegistryMirrors" . | fromYamlArray }}
+{{- range $selectedMirrors }}
+{{- if not .shareWith }}
+{{- $autoscaling := mergeOverwrite (deepCopy ($.Values.packageMirror.registry.autoscaling | default dict)) (.autoscaling | default dict) }}
+{{- if $autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "buildkit-service.packageMirror.fullname" $ }}-registry-{{ .name }}
+  namespace: {{ include "buildkit-service.packageMirror.namespace" $ }}
+  labels:
+    {{- include "buildkit-service.packageMirror.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .serviceName }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ include "buildkit-service.packageMirror.fullname" $ }}-registry-{{ .name }}
+  minReplicas: {{ $autoscaling.minReplicas }}
+  maxReplicas: {{ $autoscaling.maxReplicas }}
+  behavior:
+    {{- toYaml $autoscaling.behavior | nindent 4 }}
+  metrics:
     - type: ContainerResource
       containerResource:
         name: cpu
-        container: apt-yum
-        target:
-          type: Utilization
-          averageUtilization: {{ .Values.packageMirror.autoscaling.metrics.aptYum.cpu.averageUtilization }}
-    - type: ContainerResource
-      containerResource:
-        name: memory
-        container: apt-yum
+        container: registry-{{ .name }}
         target:
           type: AverageValue
-          averageValue: {{ .Values.packageMirror.autoscaling.metrics.aptYum.memory.averageValue }}
+          averageValue: {{ $autoscaling.averageValue }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}

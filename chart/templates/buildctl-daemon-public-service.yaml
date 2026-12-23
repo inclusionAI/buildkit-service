@@ -13,7 +13,9 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.buildctlDaemon.publicService.type }}
+  {{- if has .Values.buildctlDaemon.publicService.type (list "NodePort" "LoadBalancer") }}
   externalTrafficPolicy: {{ .Values.buildctlDaemon.publicService.externalTrafficPolicy }}
+  {{- end }}
   ports:
     - name: {{ .Values.buildctlDaemon.container.portName }}
       port: {{ .Values.buildctlDaemon.publicService.port }}

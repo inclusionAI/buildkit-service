@@ -1,0 +1,5 @@
+# Pass the worker image used by the target deployment with --build-arg BASE_IMAGE=...
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+COPY buildctl-daemon /usr/bin/buildctl-daemon

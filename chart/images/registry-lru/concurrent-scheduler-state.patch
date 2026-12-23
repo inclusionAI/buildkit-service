@@ -1,0 +1,475 @@
+--- a/registry/proxy/scheduler/scheduler.go
++++ b/registry/proxy/scheduler/scheduler.go
+@@ -28,7 +28,11 @@
+ const (
+ 	entryTypeBlob = iota
+ 	entryTypeManifest
+-	indexSaveFrequency = 5 * time.Second
++	// The LRU index can contain hundreds of thousands of entries. Persisting
++	// the whole snapshot every few seconds creates avoidable disk traffic;
++	// one minute still bounds restart-time LRU staleness well below the cache
++	// retention horizon.
++	indexSaveFrequency = time.Minute
+ 
+ 	// evictLockStripes bounds the per-digest eviction lock pool. Digests
+ 	// are hashed (taking the first byte of the encoded hex) into one of
+@@ -58,10 +62,18 @@
+ 	LastAccess time.Time
+ }
+ 
++// blobReferenceSummary keeps shared-CAS lookups O(1) without allocating a
++// nested map for every (usually unique) digest.
++type blobReferenceSummary struct {
++	Example string
++	Count   int
++}
++
+ // New returns a new instance of the scheduler
+ func New(ctx context.Context, driver driver.StorageDriver, path string) *TTLExpirationScheduler {
+ 	return &TTLExpirationScheduler{
+ 		entries:         make(map[string]*schedulerEntry),
++		blobReferences:  make(map[digest.Digest]blobReferenceSummary),
+ 		driver:          driver,
+ 		pathToStateFile: path,
+ 		ctx:             ctx,
+@@ -77,7 +89,8 @@
+ type TTLExpirationScheduler struct {
+ 	sync.Mutex
+ 
+-	entries map[string]*schedulerEntry
++	entries        map[string]*schedulerEntry
++	blobReferences map[digest.Digest]blobReferenceSummary
+ 
+ 	driver          driver.StorageDriver
+ 	ctx             context.Context
+@@ -110,10 +123,15 @@
+ 	// be skipped.
+ 	reconciled atomic.Bool
+ 
+-	indexDirty  bool
+-	saveTimer   *time.Ticker
+-	doneChan    chan struct{}
+-	ttlDisabled bool
++	indexDirty bool
++	// saveMu serialises periodic and final state-file replacements without
++	// making request-path mutations wait for JSON encoding or filesystem I/O.
++	saveMu            sync.Mutex
++	saveSequence      uint64
++	persistedSequence uint64
++	saveTimer         *time.Ticker
++	doneChan          chan struct{}
++	ttlDisabled       bool
+ }
+ 
+ // DisableTTL keeps persisted legacy TTL entries from arming timers. This is
+@@ -341,20 +359,16 @@
+ func (ttles *TTLExpirationScheduler) AnyBlobReference(dgst digest.Digest) (reference.Canonical, bool) {
+ 	ttles.Lock()
+ 	defer ttles.Unlock()
+-	for key, entry := range ttles.entries {
+-		if entry.EntryType != entryTypeBlob {
+-			continue
+-		}
+-		ref, err := reference.Parse(key)
+-		if err != nil {
+-			continue
+-		}
+-		canonical, ok := ref.(reference.Canonical)
+-		if ok && canonical.Digest() == dgst {
+-			return canonical, true
+-		}
++	summary, ok := ttles.blobReferences[dgst]
++	if !ok {
++		return nil, false
+ 	}
+-	return nil, false
++	ref, err := reference.Parse(summary.Example)
++	if err != nil {
++		return nil, false
++	}
++	canonical, ok := ref.(reference.Canonical)
++	return canonical, ok
+ }
+ 
+ // ClaimVacuum atomically removes the entry keyed by selfKey and reports
+@@ -370,33 +384,86 @@
+ func (ttles *TTLExpirationScheduler) ClaimVacuum(selfKey string, dgst digest.Digest) bool {
+ 	ttles.Lock()
+ 	defer ttles.Unlock()
+-	if _, ok := ttles.entries[selfKey]; ok {
+-		delete(ttles.entries, selfKey)
+-		ttles.indexDirty = true
+-	}
++	ttles.removeEntryLocked(selfKey)
+ 	return !ttles.hasOtherRefsLocked(selfKey, dgst)
+ }
+ 
+-// hasOtherRefsLocked must be called with ttles.Mutex held. It scans the
+-// entries map for any reference to dgst other than excludeKey.
+-// Canonical reference.String() is "<name>@<digest>"; the suffix match
+-// uses the last '@' because repository names may contain ':' but not
+-// '@'.
++// hasOtherRefsLocked must be called with ttles.Mutex held.
+ func (ttles *TTLExpirationScheduler) hasOtherRefsLocked(excludeKey string, dgst digest.Digest) bool {
+-	suffix := dgst.String()
+-	for key := range ttles.entries {
+-		if key == excludeKey {
+-			continue
++	summary, ok := ttles.blobReferences[dgst]
++	if !ok {
++		return false
++	}
++	entry, excluded := ttles.entries[excludeKey]
++	return summary.Count > 1 || !excluded || entry.EntryType != entryTypeBlob || digestFromKey(excludeKey) != dgst
++}
++
++func digestFromKey(key string) digest.Digest {
++	idx := strings.LastIndexByte(key, '@')
++	if idx < 0 {
++		return ""
++	}
++	dgst := digest.Digest(key[idx+1:])
++	if err := dgst.Validate(); err != nil {
++		return ""
++	}
++	return dgst
++}
++
++func (ttles *TTLExpirationScheduler) indexBlobKeyLocked(key string) {
++	dgst := digestFromKey(key)
++	if dgst == "" {
++		return
++	}
++	summary := ttles.blobReferences[dgst]
++	if summary.Count == 0 {
++		summary.Example = key
++	}
++	summary.Count++
++	ttles.blobReferences[dgst] = summary
++}
++
++func (ttles *TTLExpirationScheduler) unindexBlobKeyLocked(key string) {
++	dgst := digestFromKey(key)
++	summary, ok := ttles.blobReferences[dgst]
++	if !ok {
++		return
++	}
++	summary.Count--
++	if summary.Count <= 0 {
++		delete(ttles.blobReferences, dgst)
++		return
++	}
++	if summary.Example == key {
++		for candidate, entry := range ttles.entries {
++			if candidate != key && entry.EntryType == entryTypeBlob && digestFromKey(candidate) == dgst {
++				summary.Example = candidate
++				break
++			}
+ 		}
+-		idx := strings.LastIndexByte(key, '@')
+-		if idx < 0 {
+-			continue
+-		}
+-		if key[idx+1:] == suffix {
+-			return true
++	}
++	ttles.blobReferences[dgst] = summary
++}
++
++func (ttles *TTLExpirationScheduler) removeEntryLocked(key string) {
++	entry, ok := ttles.entries[key]
++	if !ok {
++		return
++	}
++	delete(ttles.entries, key)
++	if entry.EntryType == entryTypeBlob {
++		ttles.unindexBlobKeyLocked(key)
++	}
++	ttles.indexDirty = true
++}
++
++func (ttles *TTLExpirationScheduler) rebuildBlobReferencesLocked() {
++	ttles.blobReferences = make(map[digest.Digest]blobReferenceSummary)
++	for key, entry := range ttles.entries {
++		if entry.EntryType == entryTypeBlob {
++			ttles.indexBlobKeyLocked(key)
+ 		}
+ 	}
+-	return false
+ }
+ 
+ // Start starts the scheduler
+@@ -412,6 +479,7 @@
+ 		ttles.Unlock()
+ 		return fmt.Errorf("scheduler already started")
+ 	}
++	ttles.rebuildBlobReferencesLocked()
+ 
+ 	dcontext.GetLogger(ttles.ctx).Infof("Starting cached object TTL expiration scheduler...")
+ 	ttles.stopped = false
+@@ -458,19 +526,9 @@
+ 		for {
+ 			select {
+ 			case <-ttles.saveTimer.C:
+-				ttles.Lock()
+-				if !ttles.indexDirty {
+-					ttles.Unlock()
+-					continue
+-				}
+-
+-				err := ttles.writeState()
+-				if err != nil {
++				if err := ttles.saveDirtyState(); err != nil {
+ 					dcontext.GetLogger(ttles.ctx).Errorf("Error writing scheduler state: %s", err)
+-				} else {
+-					ttles.indexDirty = false
+ 				}
+-				ttles.Unlock()
+ 
+ 			case <-ttles.doneChan:
+ 				return
+@@ -489,20 +547,34 @@
+ 		EntryType:  eType,
+ 	}
+ 	dcontext.GetLogger(ttles.ctx).Infof("Adding new scheduler entry for %s with ttl=%s", entry.Key, time.Until(entry.Expiry))
+-	if oldEntry, present := ttles.entries[entry.Key]; present && oldEntry.timer != nil {
++	oldEntry, present := ttles.entries[entry.Key]
++	if present && oldEntry.timer != nil {
+ 		oldEntry.timer.Stop()
+ 	}
++	if present && oldEntry.EntryType == entryTypeBlob && eType != entryTypeBlob {
++		ttles.unindexBlobKeyLocked(entry.Key)
++	}
+ 	ttles.entries[entry.Key] = entry
++	if (!present || oldEntry.EntryType != entryTypeBlob) && eType == entryTypeBlob {
++		ttles.indexBlobKeyLocked(entry.Key)
++	}
+ 	entry.timer = ttles.startTimer(entry, ttl)
+ 	ttles.indexDirty = true
+ }
+ 
+ func (ttles *TTLExpirationScheduler) track(r reference.Reference, at time.Time, eType int) {
+ 	entry := &schedulerEntry{Key: r.String(), LastAccess: at, EntryType: eType}
+-	if oldEntry, present := ttles.entries[entry.Key]; present && oldEntry.timer != nil {
++	oldEntry, present := ttles.entries[entry.Key]
++	if present && oldEntry.timer != nil {
+ 		oldEntry.timer.Stop()
+ 	}
++	if present && oldEntry.EntryType == entryTypeBlob && eType != entryTypeBlob {
++		ttles.unindexBlobKeyLocked(entry.Key)
++	}
+ 	ttles.entries[entry.Key] = entry
++	if (!present || oldEntry.EntryType != entryTypeBlob) && eType == entryTypeBlob {
++		ttles.indexBlobKeyLocked(entry.Key)
++	}
+ 	ttles.indexDirty = true
+ }
+ 
+@@ -540,8 +612,7 @@
+ 		// it with a fresh one (new timer) that must not be evicted.
+ 		ttles.Lock()
+ 		if cur, ok := ttles.entries[entry.Key]; ok && cur == entry {
+-			delete(ttles.entries, entry.Key)
+-			ttles.indexDirty = true
++			ttles.removeEntryLocked(entry.Key)
+ 		}
+ 		ttles.Unlock()
+ 	})
+@@ -550,13 +621,6 @@
+ // Stop stops the scheduler.
+ func (ttles *TTLExpirationScheduler) Stop() error {
+ 	ttles.Lock()
+-	defer ttles.Unlock()
+-
+-	err := ttles.writeState()
+-	if err != nil {
+-		err = fmt.Errorf("error writing scheduler state: %w", err)
+-	}
+-
+ 	for _, entry := range ttles.entries {
+ 		if entry.timer != nil {
+ 			entry.timer.Stop()
+@@ -566,15 +630,73 @@
+ 	close(ttles.doneChan)
+ 	ttles.saveTimer.Stop()
+ 	ttles.stopped = true
++	snapshot := cloneEntries(ttles.entries)
++	ttles.saveSequence++
++	sequence := ttles.saveSequence
++	ttles.indexDirty = false
++	ttles.Unlock()
++
++	err := ttles.writeSnapshot(snapshot, sequence)
++	if err != nil {
++		err = fmt.Errorf("error writing scheduler state: %w", err)
++	}
+ 	return err
+ }
+ 
+-func (ttles *TTLExpirationScheduler) writeState() error {
+-	jsonBytes, err := json.Marshal(ttles.entries)
++// saveDirtyState snapshots the index while holding the scheduler mutex, then
++// releases it before the expensive JSON encoding and filesystem replacement.
++// A mutation that arrives during the write sets indexDirty again and is picked
++// up by the next checkpoint.
++func (ttles *TTLExpirationScheduler) saveDirtyState() error {
++	ttles.Lock()
++	if ttles.stopped || !ttles.indexDirty {
++		ttles.Unlock()
++		return nil
++	}
++	snapshot := cloneEntries(ttles.entries)
++	ttles.saveSequence++
++	sequence := ttles.saveSequence
++	ttles.indexDirty = false
++	ttles.Unlock()
++
++	err := ttles.writeSnapshot(snapshot, sequence)
+ 	if err != nil {
++		ttles.Lock()
++		ttles.indexDirty = true
++		ttles.Unlock()
++	}
++	return err
++}
++
++func (ttles *TTLExpirationScheduler) writeSnapshot(entries map[string]*schedulerEntry, sequence uint64) error {
++	ttles.saveMu.Lock()
++	defer ttles.saveMu.Unlock()
++	if sequence <= ttles.persistedSequence {
++		return nil
++	}
++	if err := ttles.writeState(entries); err != nil {
+ 		return err
+ 	}
++	ttles.persistedSequence = sequence
++	return nil
++}
+ 
++func cloneEntries(entries map[string]*schedulerEntry) map[string]*schedulerEntry {
++	snapshot := make(map[string]*schedulerEntry, len(entries))
++	for key, entry := range entries {
++		copy := *entry
++		copy.timer = nil
++		snapshot[key] = &copy
++	}
++	return snapshot
++}
++
++func (ttles *TTLExpirationScheduler) writeState(entries map[string]*schedulerEntry) error {
++	jsonBytes, err := json.Marshal(entries)
++	if err != nil {
++		return err
++	}
++
+ 	err = ttles.driver.PutContent(ttles.ctx, ttles.pathToStateFile, jsonBytes)
+ 	if err != nil {
+ 		return err
+--- a/registry/proxy/scheduler/scheduler_test.go
++++ b/registry/proxy/scheduler/scheduler_test.go
+@@ -14,9 +14,25 @@
+ 	"github.com/opencontainers/go-digest"
+ 
+ 	"github.com/distribution/distribution/v3/internal/dcontext"
++	"github.com/distribution/distribution/v3/registry/storage/driver"
+ 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+ )
+ 
++type blockingPutDriver struct {
++	driver.StorageDriver
++	entered chan struct{}
++	release <-chan struct{}
++	once    sync.Once
++}
++
++func (d *blockingPutDriver) PutContent(ctx context.Context, path string, content []byte) error {
++	d.once.Do(func() {
++		close(d.entered)
++		<-d.release
++	})
++	return d.StorageDriver.PutContent(ctx, path, content)
++}
++
+ func testRefs(t *testing.T) (reference.Reference, reference.Reference, reference.Reference) {
+ 	ref1, err := reference.Parse("testrepo@sha256:aaaaeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+ 	if err != nil {
+@@ -223,7 +239,79 @@
+ 	defer mu.Unlock()
+ 	if len(remainingRepos) != 0 {
+ 		t.Fatalf("Repositories remaining: %#v", remainingRepos)
++	}
++}
++
++func TestStateWriteDoesNotHoldSchedulerLock(t *testing.T) {
++	ctx := dcontext.Background()
++	base := inmemory.New()
++	release := make(chan struct{})
++	drv := &blockingPutDriver{
++		StorageDriver: base,
++		entered:       make(chan struct{}),
++		release:       release,
++	}
++	s := New(ctx, drv, "/lru-state")
++	s.DisableTTL()
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++
++	refs := testRefsN(t, 2)
++	if err := s.TouchBlob(refs[0]); err != nil {
++		t.Fatal(err)
++	}
++	saved := make(chan error, 1)
++	go func() { saved <- s.saveDirtyState() }()
++	select {
++	case <-drv.entered:
++	case <-time.After(time.Second):
++		close(release)
++		t.Fatal("state write did not reach storage driver")
+ 	}
++
++	touched := make(chan error, 1)
++	go func() { touched <- s.TouchBlob(refs[1]) }()
++	select {
++	case err := <-touched:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(200 * time.Millisecond):
++		close(release)
++		t.Fatal("TouchBlob blocked behind state-file I/O")
++	}
++
++	close(release)
++	if err := <-saved; err != nil {
++		t.Fatal(err)
++	}
++	s.Lock()
++	dirty := s.indexDirty
++	s.Unlock()
++	if !dirty {
++		t.Fatal("mutation during state write must leave the index dirty")
++	}
++	if err := s.saveDirtyState(); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.Stop(); err != nil {
++		t.Fatal(err)
++	}
++
++	content, err := base.GetContent(ctx, "/lru-state")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var restored map[string]*schedulerEntry
++	if err := json.Unmarshal(content, &restored); err != nil {
++		t.Fatal(err)
++	}
++	for _, ref := range refs {
++		if _, ok := restored[ref.String()]; !ok {
++			t.Fatalf("persisted state is missing %s", ref)
++		}
++	}
+ }
+ 
+ func TestDoubleStart(t *testing.T) {

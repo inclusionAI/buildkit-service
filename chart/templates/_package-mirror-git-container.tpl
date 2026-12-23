@@ -21,12 +21,6 @@ with `nindent 8` under a `containers:` list.
       value: {{ .Values.packageMirror.git.env.maxActiveRequests | quote }}
     - name: GIT_CACHE_BUSY_TIMEOUT_SECONDS
       value: {{ .Values.packageMirror.git.env.busyTimeoutSeconds | quote }}
-    - name: GIT_CACHE_MAX_REQUEST_BODY_BYTES
-      value: {{ .Values.packageMirror.git.env.maxRequestBodyBytes | int64 | quote }}
-    - name: GIT_CACHE_REQUEST_READ_TIMEOUT_SECONDS
-      value: {{ .Values.packageMirror.git.env.requestReadTimeoutSeconds | int | quote }}
-    - name: GIT_CACHE_ALLOW_PRIVATE_UPSTREAMS
-      value: {{ .Values.packageMirror.git.env.allowPrivateUpstreams | quote }}
     - name: GIT_CACHE_UPSTREAM_SCHEME
       value: {{ .Values.packageMirror.git.env.upstreamScheme | quote }}
     {{- if .Values.packageMirror.git.env.gitTimeoutSeconds }}
@@ -56,6 +50,8 @@ with `nindent 8` under a `containers:` list.
       value: {{ .Values.packageMirror.git.env.gcIntervalSeconds | quote }}
     - name: GIT_CACHE_GC_TARGET_RATIO
       value: {{ .Values.packageMirror.git.env.gcTargetRatio | quote }}
+    - name: GIT_CACHE_ACCESS_TOUCH_INTERVAL_SECONDS
+      value: {{ .Values.packageMirror.git.env.accessTouchIntervalSeconds | quote }}
     {{- end }}
     {{- if .Values.packageMirror.git.env.packThreads }}
     # Bound pack-objects memory on the CURRENT image too: git-cache-server
