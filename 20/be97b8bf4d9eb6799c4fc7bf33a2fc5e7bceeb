@@ -1,0 +1,34 @@
+internal/durable/conversion_test.go
+  s_d1fab5f448d2b7::t_c2bcac02943e28 4,8,13-14,25-76
+  s_d1fab5f448d2b7::t_ebdaa2d04db66b 77
+internal/durable/store.go
+  s_d1fab5f448d2b7::t_bd36630fb543d2 223-224,226-228,236-238,244,250-272,274
+internal/durable/conversion.go
+  s_d1fab5f448d2b7::t_8bfa4c837a0b38 21-25,28,31-32,37,45,49,54,57,63,67,69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "20be97b8bf4d9eb6799c4fc7bf33a2fc5e7bceeb",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_5a5cdf0578938c": 55,
+    "t_89c22c3d8750fd": 5,
+    "t_8bfa4c837a0b38": 5,
+    "t_928091a0f03cd0": 5,
+    "t_aa2986a8b311e5": 55,
+    "t_bd36630fb543d2": 5,
+    "t_c2bcac02943e28": 5,
+    "t_dbf7bcf0104fa6": 5
+  }
+}
