@@ -22,7 +22,7 @@ Use a Nydus-capable Worker and disable routing in the default mode. Configure th
 
 ### Rollout and rollback
 
-1. Block `POST /v2/conversions` during the upgrade. Upgrade **all executors in the scope first**, including publication recovery processes. Check that startup applied [migration 020](../internal/durable/migrations/020_conversions.sql) and [migration 021](../internal/durable/migrations/021_build_failure_info.sql) and that all old executors have exited. Older executors cannot process conversion inputs or enforce the destination check during recovery.
+1. Block `POST /v2/conversions` during the upgrade. Upgrade **all executors in the scope first**, including publication recovery processes. Check that startup applied migrations [020](../internal/durable/migrations/020_conversions.sql), [021](../internal/durable/migrations/021_build_failure_info.sql) and [022](../internal/durable/migrations/022_export_failure_info.sql) and that all old executors have exited. Older executors cannot process conversion inputs or enforce the destination check during recovery.
 2. Upgrade every entry. With authentication, check `GET /v2/intake-ready` and `HEAD /v2/images?image=<encoded-ref>`. Test one conversion with a dedicated immutable tag and verify the output before opening the route to clients.
 3. To roll back, block new conversions and stop submitting them from clients. Keep the new binaries running until all accepted conversions have finished and all pending or uncertain publications have been reconciled. Check the registry even for canceled jobs. Roll back entries first, then executors. Keep the additive migration and the original input shards.
 
@@ -37,11 +37,13 @@ Use a Nydus-capable Worker and disable routing in the default mode. Configure th
 
 When a conversion fails, the executor classifies the error before redacting diagnostics that contain URLs or query parameters. The task API reads `error_code`, `error_phase` and `registry_error` from the separately saved classification. Older records retain the text-based fallback.
 
+If a staged export fails and the private tag lookup is inconclusive, recovery keeps the classification with that attempt and stage. It reports the classification only if the attempt ends in terminal failure. A late manifest, a successful retry or cancellation does not surface the earlier failure.
+
 The entry stores a small marker ZIP on the input shard. Before the first Solve, the executor validates the source and saves its manifest digest in PostgreSQL. Retries use that digest and check the destination again. A valid existing destination can turn a retry into a successful skip.
 
 Overlapping conversions of the same normalized source tag in one scope share **one ID** even when `directReuse` is off. Cancellation affects all callers. A submission after completion gets a new ID and checks the registry again.
 
-Registry checks and writes are separate operations. Another writer can create the tag after a check, including during a direct push. Use one immutable source tag per version and reserve the matching `_nydus_v3` tag in the same repository for this service. Enforce tag immutability in the registry to prevent overwrites.
+For staged conversions the publisher defers the write if destination checks disagree. It rechecks the tag before each manifest PUT and sends `If-None-Match: *`. A registry may ignore this condition, and direct pushes also have a window between checking and writing. Reserve the matching `_nydus_v3` tag for this service and enforce tag immutability in the registry to prevent concurrent overwrites. Use a separate source tag for each version.
 
 ## Reuse and cancellation
 
