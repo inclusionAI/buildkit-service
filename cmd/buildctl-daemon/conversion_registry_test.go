@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/distribution/reference"
 	"github.com/labstack/echo/v4"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -75,6 +76,27 @@ func TestParseConversionRequest(t *testing.T) {
 			var input *submitInputError
 			if result != "" || !errors.As(err, &input) || input.status != tc.status {
 				t.Fatalf("source %q, err=%v, want HTTP %d", result, err, tc.status)
+			}
+		})
+	}
+}
+
+func TestConversionDockerfilePreservesRegistry(t *testing.T) {
+	for _, image := range []string{"docker.io/localhost/app:v1", "docker.io/example.org/app:v1", "docker.io/library/alpine:latest"} {
+		t.Run(image, func(t *testing.T) {
+			dir := t.TempDir()
+			base, err := writeConversionDockerfile(dir, image, fakeImageDigest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			line, _, _ := strings.Cut(string(raw), "\n")
+			ref, err := reference.ParseNormalizedNamed(strings.TrimPrefix(line, "FROM "))
+			if err != nil || ref.String() != image+"@"+fakeImageDigest || line != "FROM "+base {
+				t.Fatalf("pinned reference changed: %q, parsed %v, err %v", line, ref, err)
 			}
 		})
 	}

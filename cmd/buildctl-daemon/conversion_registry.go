@@ -96,7 +96,8 @@ func writeConversionDockerfile(dir, image, digestValue string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pin conversion source: %w", err)
 	}
-	base := reference.FamiliarString(canonical)
+	// A shortened Docker Hub path can be parsed as a different registry.
+	base := canonical.String()
 	data := "FROM " + base + "\nLABEL io.akernel.nydus.source-digest=" + d.String() + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(data), 0o644); err != nil {
 		return "", fmt.Errorf("write conversion Dockerfile: %w", err)
