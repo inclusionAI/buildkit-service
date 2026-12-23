@@ -1,0 +1,22 @@
+cmd/buildctl-daemon/conversion_registry.go
+  s_d1fab5f448d2b7::t_aa2986a8b311e5 99-100
+cmd/buildctl-daemon/conversion_registry_test.go
+  s_d1fab5f448d2b7::t_5a5cdf0578938c 19,84-100
+  s_d1fab5f448d2b7::t_a6f1e55a1abded 101-103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "fc86f23ace636480f015582a8971cb828098cc4e",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}
