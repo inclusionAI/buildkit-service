@@ -1,13 +1,17 @@
 package durable
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -15,6 +19,59 @@ func nativeRequest(image string) SubmitRequest {
 	return SubmitRequest{
 		Image: image, RoutedTarget: image, ImageType: "nydus", Push: true, Conversion: true,
 		Zip: strings.NewReader("zip"), ZipBytes: 3, Options: json.RawMessage(`{"conversion":true,"retry":1}`),
+	}
+}
+
+// The duplicate locks a row but does not UPDATE it, so a deferred SQL trigger
+// cannot inject a warning for this path. Deliver the same notice at COMMIT
+// without changing replication settings on a shared test server.
+type canceledSyncWait struct{ enabled atomic.Bool }
+
+func (w *canceledSyncWait) TraceQueryStart(ctx context.Context, c *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if w.enabled.Load() && strings.EqualFold(q.SQL, "COMMIT") {
+		c.Config().OnNotice(c.PgConn(), &pgconn.Notice{Severity: "WARNING", Code: "57014", Message: "canceling wait for synchronous replication"})
+	}
+	return ctx
+}
+
+func (*canceledSyncWait) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestConversionCommitWarningRejectsFirstAndDuplicate(t *testing.T) {
+	a, fleet := openAdmission(t)
+	ctx := t.Context()
+	cfg := a.Store.pool.Config()
+	w := new(canceledSyncWait)
+	cfg.ConnConfig.Tracer = w
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	a.Store = &Store{pool: pool}
+	a.MaxQueuedBuilds = 1
+	const image = "registry.example.org/team/app:v1"
+	req := nativeRequest(image)
+	req.Finalize = func(context.Context, FileRef, *SubmitRequest) error {
+		w.enabled.Store(true) // After staging, before the build admission.
+		return nil
+	}
+	for _, request := range []SubmitRequest{req, nativeRequest(image)} {
+		rec, _, err := a.Submit(ctx, request)
+		if rec != nil || !errors.Is(err, errCommitUncertain) {
+			t.Fatalf("unconfirmed admission returned %v, %v", rec, err)
+		}
+	}
+	var id string
+	if err := pool.QueryRow(ctx, "SELECT id FROM builds WHERE image=$1", image).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	w.enabled.Store(false)
+	rec, ref, err := a.Submit(ctx, nativeRequest(image))
+	if err != nil || rec == nil || rec.ID != id {
+		t.Fatalf("confirmed duplicate did not reuse %s: %v, %v", id, rec, err)
+	}
+	if err := fleet.Verify(ref); err != nil {
+		t.Fatal(err)
 	}
 }
 

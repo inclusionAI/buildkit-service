@@ -18,18 +18,23 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 		var rec *BuildRecord
 		var pending bool
 		err := s.retryReadOnly(ctx, func(ctx context.Context) error {
-			return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-				rec, pending = nil, false
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			var err error
+			rec, err = s.admissionTx(ctx, func(tx pgx.Tx) (*BuildRecord, error) {
+				pending = false
 				// Serialize short reservations for the same scope and tag only.
 				if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))", r.EntryScope+"\n"+r.Image); err != nil {
-					return err
+					return nil, err
 				}
 				var id, state string
+				// Retain the row lock even for a duplicate. Its WAL record makes
+				// this COMMIT wait for replication past the original admission.
 				err := tx.QueryRow(ctx, `SELECT u.build_id,u.state FROM conversion_requests c
                     JOIN uploads u ON u.build_id=c.upload_id
                     WHERE c.entry_scope=$1 AND c.image=$2 FOR UPDATE OF u`, r.EntryScope, r.Image).Scan(&id, &state)
 				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
+					return nil, err
 				}
 				switch state {
 				case "staging":
@@ -37,31 +42,31 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation) (*B
 					tag, err := tx.Exec(ctx, `UPDATE uploads SET state='reaping',reap_after=now()
                         WHERE build_id=$1 AND expires_at<=clock_timestamp()`, id)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					if tag.RowsAffected() == 0 {
 						pending = true
-						return nil
+						return nil, nil
 					}
 				case "committed":
 					previous, err := scanBuild(tx.QueryRow(ctx, selectBuild+` AND id=$1 AND entry_scope=$2 AND state IN ('queued','running')`, id, r.EntryScope))
 					if err == nil {
-						rec = previous
-						return nil
+						return previous, nil
 					}
 					if !errors.Is(err, pgx.ErrNoRows) {
-						return err
+						return nil, err
 					}
 				}
 				// Start a fresh object lifetime after waiting for a crashed writer.
 				r.ObjectKey = uploadObjectKey(r.BuildID, time.Now().Add(r.ExpiresIn))
 				if err := reserveUpload(ctx, tx, *r); err != nil {
-					return err
+					return nil, err
 				}
 				_, err = tx.Exec(ctx, `INSERT INTO conversion_requests(entry_scope,image,upload_id) VALUES($1,$2,$3)
                     ON CONFLICT (entry_scope,image) DO UPDATE SET upload_id=EXCLUDED.upload_id`, r.EntryScope, r.Image, r.BuildID)
-				return err
+				return nil, err
 			})
+			return err
 		})
 		if err != nil || !pending {
 			return rec, err

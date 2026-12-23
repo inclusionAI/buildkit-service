@@ -220,8 +220,12 @@ func (s *Store) deferReap(ctx context.Context, id string, until time.Time) error
 func (s *Store) CommitUpload(ctx context.Context, c UploadCommit) (*BuildRecord, error) {
 	var rec *BuildRecord
 	err := s.retryReadOnly(ctx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, admissionDBTimeout)
+		defer cancel()
 		var err error
-		rec, err = s.commitUploadOnce(ctx, c)
+		rec, err = s.admissionTx(ctx, func(tx pgx.Tx) (*BuildRecord, error) {
+			return commitUploadOnce(ctx, tx, c)
+		})
 		return err
 	})
 	return rec, err
@@ -229,23 +233,45 @@ func (s *Store) CommitUpload(ctx context.Context, c UploadCommit) (*BuildRecord,
 
 const commitWarningKey = "durable.admission.commitWarning"
 
-func (s *Store) commitUploadOnce(ctx context.Context, c UploadCommit) (*BuildRecord, error) {
-	ctx, cancel := context.WithTimeout(ctx, admissionDBTimeout)
-	defer cancel()
-
+// admissionTx must confirm COMMIT before handing out a task ID, including one
+// read from a prior admission that may not have reached its synchronous replica.
+func (s *Store) admissionTx(ctx context.Context, run func(pgx.Tx) (*BuildRecord, error)) (*BuildRecord, error) {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Release()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	rec, err := run(tx)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		// A staging reservation does not acknowledge any build.
+		return nil, tx.Commit(ctx)
+	}
+	warned := false
+	data := conn.Conn().PgConn().CustomData()
+	data[commitWarningKey] = &warned
+	defer delete(data, commitWarningKey)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, errors.Join(errCommitUncertain, err)
+	}
+	if warned {
+		return nil, fmt.Errorf("%w: server warning during COMMIT", errCommitUncertain)
+	}
+	// A positive COMMIT reply without a warning confirms the build even if the deadline just elapsed.
+	return rec, nil
+}
+
+func commitUploadOnce(ctx context.Context, tx pgx.Tx, c UploadCommit) (*BuildRecord, error) {
 	var rec BuildRecord
-	err = tx.QueryRow(ctx, `UPDATE uploads
+	err := tx.QueryRow(ctx, `UPDATE uploads
 		SET state = 'committed', committed_at = now(), actual_bytes = $2, sha256 = $3, file_store_id = $4
 		WHERE build_id = $1 AND state = 'staging' AND expires_at > now() AND $2::bigint >= 0 AND (reserved_bytes < 0 OR reserved_bytes >= $2)
 		RETURNING file_store_id, object_key`,
@@ -290,17 +316,6 @@ func (s *Store) commitUploadOnce(ctx context.Context, c UploadCommit) (*BuildRec
 	if err != nil {
 		return nil, err
 	}
-	warned := false
-	data := conn.Conn().PgConn().CustomData()
-	data[commitWarningKey] = &warned
-	defer delete(data, commitWarningKey)
-	if err := tx.Commit(ctx); err != nil {
-		return nil, errors.Join(errCommitUncertain, err)
-	}
-	if warned {
-		return nil, fmt.Errorf("%w: server warning during COMMIT", errCommitUncertain)
-	}
-	// A positive COMMIT reply without a warning confirms the build even if the deadline just elapsed.
 	rec.Options = c.Options
 	return &rec, nil
 }
