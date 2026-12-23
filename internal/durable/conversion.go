@@ -120,16 +120,18 @@ func (s *Store) PinConversionSource(ctx context.Context, l *ExecutionLease, sour
 	})
 }
 
-// SkipConversionPublication handles a sibling that appeared after preflight.
-// Serialize with AdvancePublication. Never label a different digest as verified
-// and never release a tag for which an earlier PUT might still be in flight.
+// SkipConversionPublication accepts a verified alternative without claiming
+// our output was verified. Only immutable referrers can coexist after a PUT.
+// A tag must still be in the selected phase.
 func (s *Store) SkipConversionPublication(ctx context.Context, p Publication) (bool, error) {
 	changed := false
 	err := s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var id string
 		err := tx.QueryRow(ctx, `SELECT id FROM builds WHERE id=$1 AND publishing AND
-            options @> '{"conversion":true}' AND deadline_at>clock_timestamp()
-            AND cancel_requested_at IS NULL FOR NO KEY UPDATE`, p.ID).Scan(&id)
+            options @> '{"conversion":true}' AND cancel_requested_at IS NULL AND
+            (($2='selected' AND deadline_at>clock_timestamp()) OR
+             ($2='sending' AND options->>'referrer_digest'=$3 AND deadline_at+interval '45 seconds'>clock_timestamp()))
+            FOR NO KEY UPDATE`, p.ID, p.Phase, p.Referrer).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -137,7 +139,7 @@ func (s *Store) SkipConversionPublication(ctx context.Context, p Publication) (b
 			return err
 		}
 		tag, err := tx.Exec(ctx, `DELETE FROM execution_outputs WHERE build_id=$1 AND stage='nydus'
-            AND target=$2 AND digest=$3 AND phase='selected'`, id, p.Target, p.Digest)
+            AND target=$2 AND digest=$3 AND phase=$4`, id, p.Target, p.Digest, p.Phase)
 		if err != nil || tag.RowsAffected() != 1 {
 			return err
 		}

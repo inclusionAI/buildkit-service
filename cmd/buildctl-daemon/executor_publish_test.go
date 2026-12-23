@@ -259,6 +259,10 @@ func (s *conversionPublicationStore) AdvancePublication(ctx context.Context, p d
 
 func (s *conversionPublicationStore) SkipConversionPublication(_ context.Context, p durable.Publication) (bool, error) {
 	s.skips++
+	if p.Phase == "sending" && p.Referrer != "" {
+		s.pending = nil
+		return true, nil
+	}
 	return p.Phase == "selected", nil
 }
 

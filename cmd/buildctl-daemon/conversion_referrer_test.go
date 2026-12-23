@@ -106,7 +106,7 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 		refs = append(refs, v1.Descriptor{MediaType: v1.MediaTypeImageManifest, ArtifactType: nydusReferrerType, Digest: d, Size: int64(len(raw))})
 	}
 	var puts int
-	var lost, delayed, denied, missingBootstrap bool
+	var lost, delayed, denied, missingBootstrap, concurrent bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -139,6 +139,10 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 				t.Errorf("unexpected publication: %s", r.URL.Path)
 			}
 			puts++
+			if concurrent {
+				// A competing valid result is listed before our own.
+				add(string(body) + " ")
+			}
 			add(string(body))
 			if lost {
 				w.WriteHeader(503)
@@ -272,13 +276,57 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 	mu.Lock()
 	add(other + " ")
 	mu.Unlock()
-	if ok, err := x.publishOutput(ctx, p); ok || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	if got, err := checker.conversionSource(ctx, image); err != nil || got != "" {
+		t.Fatalf("two valid results: %q %v", got, err)
+	}
+	if ok, err := x.publishOutput(ctx, p); !ok || err != nil || store.skips != 2 {
 		t.Fatalf("two candidates: %v %v", ok, err)
+	}
+	mu.Lock()
+	objects[refs[0].Digest.String()] = "corrupt"
+	mu.Unlock()
+	if got, err := checker.conversionSource(ctx, image); err != nil || got != "" {
+		t.Fatalf("valid second result: %q %v", got, err)
+	}
+	mu.Lock()
+	objects[refs[1].Digest.String()] = "corrupt"
+	mu.Unlock()
+	if ok, err := x.publishOutput(ctx, p); ok || err == nil {
+		t.Fatal("invalid candidates authorized publication")
 	}
 	mu.Lock()
 	if puts != 1 {
 		t.Fatalf("duplicate PUT: %d", puts)
 	}
+	concurrent = true
+	mu.Unlock()
+	for _, loseReceipt := range []bool{false, true} {
+		mu.Lock()
+		refs, puts, lost = nil, 0, loseReceipt
+		mu.Unlock()
+		store.pending = []durable.Publication{p}
+		skips := store.skips
+		ok, err := x.publishOutput(ctx, p)
+		if loseReceipt {
+			if ok || err == nil || len(store.pending) != 1 {
+				t.Fatal(ok, err)
+			}
+			mu.Lock()
+			// Only the other result is visible during recovery.
+			refs = refs[:1]
+			mu.Unlock()
+			ok, err = x.publishOutput(ctx, store.pending[0])
+		}
+		if !ok || err != nil || store.skips != skips+1 || len(store.pending) != 0 {
+			t.Fatalf("concurrent publication (lost receipt=%v): %v %v", loseReceipt, ok, err)
+		}
+		mu.Lock()
+		if puts != 1 {
+			t.Fatalf("unexpected PUT count: %d", puts)
+		}
+		mu.Unlock()
+	}
+	mu.Lock()
 	objects[srcDigest.String()] = original + " "
 	mu.Unlock()
 	if _, err := checker.conversionSource(ctx, image); err == nil || !strings.Contains(err.Error(), "source digest mismatch") {

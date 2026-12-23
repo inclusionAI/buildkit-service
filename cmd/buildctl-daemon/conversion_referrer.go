@@ -70,33 +70,42 @@ func (r *conversionRegistry) findReferrer(ctx context.Context) (digest.Digest, e
 		json.Unmarshal(index.Manifests, &refs) != nil {
 		return "", errors.New("invalid referrers index")
 	}
-	var match *ocispec.Descriptor
+	// Different conversions of the same source may have different digests.
+	// A failed candidate is not a miss that can authorize another PUT.
+	var candidateErr error
 	for i := range refs {
 		d := &refs[i]
 		if d.MediaType == "" || d.Digest.Validate() != nil || d.Size <= 0 {
-			return "", errors.New("invalid referrer descriptor")
+			candidateErr = errors.New("invalid referrer descriptor")
+			continue
 		}
 		if d.ArtifactType != nydusReferrerType {
 			continue
 		}
-		if d.MediaType != ocispec.MediaTypeImageManifest || d.Digest.Algorithm() != digest.SHA256 || d.Size > conversionMetadataLimit ||
-			(match != nil && match.Digest != d.Digest) {
-			return "", errors.New("invalid or ambiguous Nydus referrers")
+		candidateErr = r.verifyReferrer(ctx, d)
+		if candidateErr == nil {
+			return d.Digest, nil
 		}
-		match = d
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 	}
-	if match == nil {
-		return "", nil
+	return "", candidateErr
+}
+
+func (r *conversionRegistry) verifyReferrer(ctx context.Context, d *ocispec.Descriptor) error {
+	if d.MediaType != ocispec.MediaTypeImageManifest || d.Digest.Algorithm() != digest.SHA256 || d.Size > conversionMetadataLimit {
+		return errors.New("invalid Nydus descriptor")
 	}
-	m, size, err := r.nydusManifest(ctx, match.Digest)
+	m, size, err := r.nydusManifest(ctx, d.Digest)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if size != match.Size || m.ArtifactType != nydusReferrerType || m.Subject == nil ||
+	if size != d.Size || m.ArtifactType != nydusReferrerType || m.Subject == nil ||
 		m.Subject.Digest != r.source.Digest || m.Subject.MediaType != r.source.MediaType || m.Subject.Size != r.source.Size {
-		return "", errors.New("invalid Nydus referrer for conversion subject")
+		return errors.New("invalid Nydus referrer for conversion subject")
 	}
-	return match.Digest, nil
+	return nil
 }
 
 // Apply identical content, source and platform checks before publishing
@@ -161,13 +170,7 @@ func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publicati
 		return false, err
 	}
 	if found != "" {
-		if p.Phase == "selected" {
-			return x.store.SkipConversionPublication(ctx, p)
-		}
-		if found.String() != p.Referrer {
-			return false, errPublicationConflict
-		}
-		return x.store.AdvancePublication(ctx, p, true)
+		return x.completeReferrer(ctx, p, found)
 	}
 	if p.ReconcileOnly {
 		return false, nil
@@ -208,11 +211,20 @@ func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publicati
 	// Complete the job only when readers can discover this result.
 	// A delayed index or lost PUT receipt is retried by the sending phase.
 	found, err = reg.findReferrer(ctx)
-	if err != nil || found != expected {
+	if err != nil || found == "" {
 		return false, err
 	}
 	p.Phase = "sending"
-	return x.store.AdvancePublication(ctx, p, true)
+	return x.completeReferrer(ctx, p, found)
+}
+
+// Another conversion can satisfy the request before or after our PUT.
+// Only mark our own output verified if we actually observed its digest.
+func (x *buildExecutor) completeReferrer(ctx context.Context, p durable.Publication, found digest.Digest) (bool, error) {
+	if p.Phase == "sending" && found.String() == p.Referrer {
+		return x.store.AdvancePublication(ctx, p, true)
+	}
+	return x.store.SkipConversionPublication(ctx, p)
 }
 
 func isNydusV5(m ocispec.Manifest) bool {

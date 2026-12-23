@@ -281,7 +281,7 @@ func TestConversionPublicationDoesNotOverwrite(t *testing.T) {
 }
 
 func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
-	for _, outcome := range []string{"verified", "denied", "lost then denied"} {
+	for _, outcome := range []string{"verified", "reuse", "denied", "lost then denied"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			a, _ := openAdmission(t)
@@ -341,6 +341,18 @@ func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
 			case "verified":
 				if ok, err := s.AdvancePublication(ctx, p, true); err != nil || !ok {
 					t.Fatal(ok, err)
+				}
+			case "reuse":
+				execSQL(t, s, "UPDATE builds SET deadline_at=now()-interval '1 second' WHERE id=$1", p.ID)
+				if ok, err := s.SkipConversionPublication(ctx, p); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				got, err := s.GetBuild(ctx, a.EntryScope, p.ID)
+				if err != nil || got.State != "succeeded" {
+					t.Fatal(got, err)
+				}
+				if ok, err := s.AdvancePublication(ctx, p, true); err != nil || ok {
+					t.Fatal("stale receipt", ok, err)
 				}
 			case "denied":
 				if err := s.RejectReferrer(ctx, p); err != nil {
