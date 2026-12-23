@@ -217,6 +217,9 @@ func TestConversionMigrationUpgrade(t *testing.T) {
 		if _, err = conn.Exec(ctx, "SELECT entry_scope,image,upload_id FROM conversion_requests"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err = conn.Exec(ctx, "SELECT failure_info FROM builds LIMIT 0"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

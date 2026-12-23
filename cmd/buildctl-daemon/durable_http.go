@@ -504,9 +504,12 @@ func (s *buildServer) durableCreate(c echo.Context) error {
 func durableView(rec *durable.BuildRecord) buildTaskView {
 	opts := httpBuildOptions{Retry: defaultBuildRetry, RetryInterval: int(defaultRetryInterval / time.Second)}
 	_ = json.Unmarshal(rec.Options, &opts)
-	// Keep the v1 error classification stable for clients that alert or retry by phase and code.
+	// Redacted diagnostics cannot be reclassified reliably. Older records
+	// without structured metadata retain the original classification rules.
 	var failure buildFailureInfo
-	if rec.Error != "" {
+	if rec.FailureInfo != nil {
+		failure = *rec.FailureInfo
+	} else if rec.Error != "" {
 		switch rec.Error {
 		case "oci export: " + durable.ExportRegistryInternal, "nydus export: " + durable.ExportRegistryInternal:
 			failure = buildFailureInfo{Code: "acr_http_500", Phase: "push", RegistryError: true}

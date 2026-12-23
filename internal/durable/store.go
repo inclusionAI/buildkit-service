@@ -56,6 +56,13 @@ type UploadCommit struct {
 	Deadline      time.Duration
 }
 
+// BuildFailureInfo contains only classifier output, never worker diagnostics.
+type BuildFailureInfo struct {
+	Code          string `json:"code"`
+	Phase         string `json:"phase"`
+	RegistryError bool   `json:"registry_error"`
+}
+
 type BuildRecord struct {
 	WorkerAddr      string
 	NodeIP          string
@@ -78,6 +85,7 @@ type BuildRecord struct {
 	FinishedAt      *time.Time
 	CancelRequested *time.Time
 	Error           string
+	FailureInfo     *BuildFailureInfo
 }
 
 // ReapedUpload grants cleanup ownership. Delete the object before acknowledging the
@@ -327,14 +335,14 @@ func isReadOnlyTransaction(err error) bool {
 
 const buildColumns = `id, state, entry_scope, file_store_id, object_key,
 	file_bytes, sha256, image, routed_target, mode, image_type, push, deadline_at,
-	created_at, started_at, finished_at, cancel_requested_at, COALESCE(error, ''), options, worker_addr, node_ip`
+	created_at, started_at, finished_at, cancel_requested_at, COALESCE(error, ''), options, worker_addr, node_ip, failure_info`
 const selectBuild = "SELECT " + buildColumns + " FROM builds WHERE (expires_at IS NULL OR expires_at>now())"
 
 func scanBuild(row pgx.Row) (*BuildRecord, error) {
 	var rec BuildRecord
 	err := row.Scan(&rec.ID, &rec.State, &rec.EntryScope, &rec.FileStoreID, &rec.ObjectKey,
 		&rec.FileBytes, &rec.SHA256, &rec.Image, &rec.RoutedTarget, &rec.Mode, &rec.ImageType, &rec.Push,
-		&rec.DeadlineAt, &rec.CreatedAt, &rec.StartedAt, &rec.FinishedAt, &rec.CancelRequested, &rec.Error, &rec.Options, &rec.WorkerAddr, &rec.NodeIP)
+		&rec.DeadlineAt, &rec.CreatedAt, &rec.StartedAt, &rec.FinishedAt, &rec.CancelRequested, &rec.Error, &rec.Options, &rec.WorkerAddr, &rec.NodeIP, &rec.FailureInfo)
 	return &rec, err
 }
 

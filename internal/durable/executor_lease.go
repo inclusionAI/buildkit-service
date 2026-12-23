@@ -28,6 +28,7 @@ const (
 )
 
 type activeExecution struct {
+	failureInfo                        *BuildFailureInfo
 	verifiedReuse                      bool
 	id, owner, imageType, stage        string
 	generation, count                  int64
@@ -212,11 +213,18 @@ func (b *activeExecution) retryPolicy() (int64, time.Duration, error) {
 }
 
 func (s *Store) FinishExecution(ctx context.Context, l *ExecutionLease, outcome ExecutionOutcome, detail string, backoff time.Duration) error {
+	return s.FinishExecutionWithFailure(ctx, l, outcome, detail, backoff, nil)
+}
+
+// FinishExecutionWithFailure commits the sanitized detail and its classification
+// under the same lease fence. Only a terminal failure can expose the metadata.
+func (s *Store) FinishExecutionWithFailure(ctx context.Context, l *ExecutionLease, outcome ExecutionOutcome, detail string, backoff time.Duration, info *BuildFailureInfo) error {
 	return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		b, err := withCurrent(ctx, tx, l, true)
 		if err != nil {
 			return err
 		}
+		b.failureInfo = info
 		return b.finish(ctx, tx, outcome, detail, backoff)
 	})
 }
@@ -373,8 +381,9 @@ func (b *activeExecution) finish(ctx context.Context, tx pgx.Tx, outcome Executi
 		next_run_at=least(deadline_at,clock_timestamp()+$3::bigint*interval '1 microsecond'),
 		finished_at=CASE WHEN $2='queued' THEN NULL ELSE clock_timestamp() END,
 		error=CASE WHEN $2 IN ('succeeded','queued') THEN NULL ELSE NULLIF($4,'') END,
+		failure_info=CASE WHEN $2='failed' THEN $6::jsonb END,
 		worker_addr=CASE WHEN $2='queued' THEN '' ELSE worker_addr END,
-		node_ip=CASE WHEN $2='queued' THEN '' ELSE node_ip END WHERE id=$1`, b.id, state, backoff.Microseconds(), detail, outcome == ExecutionRegistryWait || outcome == executionRecovery)
+		node_ip=CASE WHEN $2='queued' THEN '' ELSE node_ip END WHERE id=$1`, b.id, state, backoff.Microseconds(), detail, outcome == ExecutionRegistryWait || outcome == executionRecovery, b.failureInfo)
 	return err
 }
 

@@ -22,7 +22,7 @@ Use a Nydus-capable Worker and disable routing in the default mode. Configure th
 
 ### Rollout and rollback
 
-1. Block `POST /v2/conversions` during the upgrade. Upgrade **all executors in the scope first**, including publication recovery processes. Check that startup applied [migration 020](../internal/durable/migrations/020_conversions.sql) and that all old executors have exited. Older executors cannot process conversion inputs or enforce the destination check during recovery.
+1. Block `POST /v2/conversions` during the upgrade. Upgrade **all executors in the scope first**, including publication recovery processes. Check that startup applied [migration 020](../internal/durable/migrations/020_conversions.sql) and [migration 021](../internal/durable/migrations/021_build_failure_info.sql) and that all old executors have exited. Older executors cannot process conversion inputs or enforce the destination check during recovery.
 2. Upgrade every entry. With authentication, check `GET /v2/intake-ready` and `HEAD /v2/images?image=<encoded-ref>`. Test one conversion with a dedicated immutable tag and verify the output before opening the route to clients.
 3. To roll back, block new conversions and stop submitting them from clients. Keep the new binaries running until all accepted conversions have finished and all pending or uncertain publications have been reconciled. Check the registry even for canceled jobs. Roll back entries first, then executors. Keep the additive migration and the original input shards.
 
@@ -34,6 +34,8 @@ Use a Nydus-capable Worker and disable routing in the default mode. Configure th
 - In direct push mode, a successful Solve and a valid exporter digest establish delivery. Confirmed registry HTTP 500, 502 and 504 errors can trigger backoff under the same ID. A broken pipe alone does not establish a registry failure.
 
 ### Conversion recovery
+
+When a conversion fails, the executor classifies the error before redacting diagnostics that contain URLs or query parameters. The task API reads `error_code`, `error_phase` and `registry_error` from the separately saved classification. Older records retain the text-based fallback.
 
 The entry stores a small marker ZIP on the input shard. Before the first Solve, the executor validates the source and saves its manifest digest in PostgreSQL. Retries use that digest and check the destination again. A valid existing destination can turn a retry into a successful skip.
 

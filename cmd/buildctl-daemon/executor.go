@@ -91,7 +91,7 @@ type executorStore interface {
 	RecordExportFailure(context.Context, *durable.ExecutionLease, string, string, string) error
 	ObserveExecutionSolve(context.Context, *durable.ExecutionLease, string, string) error
 	CompleteExecutionOCI(context.Context, *durable.ExecutionLease) error
-	FinishExecution(context.Context, *durable.ExecutionLease, durable.ExecutionOutcome, string, time.Duration) error
+	FinishExecutionWithFailure(context.Context, *durable.ExecutionLease, durable.ExecutionOutcome, string, time.Duration, *durable.BuildFailureInfo) error
 	ReapExecutions(context.Context, string, int) (int, error)
 }
 
@@ -539,6 +539,7 @@ func (x *buildExecutor) claimNext(ctx context.Context, allowPush bool) (*durable
 }
 
 type executionResult struct {
+	failure *buildFailureInfo
 	reused  bool
 	outcome durable.ExecutionOutcome
 	err     error
@@ -620,7 +621,7 @@ func (x *buildExecutor) execute(parent context.Context, l *durable.ExecutionLeas
 	}
 	op, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return x.store.FinishExecution(op, l, r.outcome, detail, r.backoff)
+	return x.store.FinishExecutionWithFailure(op, l, r.outcome, detail, r.backoff, r.failure)
 }
 
 func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease, logs *executorLog, prepared func()) (result executionResult) {
@@ -650,7 +651,9 @@ func (x *buildExecutor) runStages(ctx context.Context, l *durable.ExecutionLease
 				// Classify failures before sanitizing the stored diagnostic.
 				message := result.err.Error()
 				if strings.Contains(message, "://") || strings.Contains(message, "?") {
-					result.err = fmt.Errorf("native conversion failed (%s)", classifyBuildFailure(message).Code)
+					failure := classifyBuildFailure(message)
+					result.failure = &failure
+					result.err = fmt.Errorf("native conversion failed (%s)", failure.Code)
 				}
 			}
 		}()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -137,6 +138,69 @@ func TestDurableConversionLifecycle(t *testing.T) {
 	}
 	if next := post(conversionPayload); next.ID == first.ID {
 		t.Fatal("terminal conversion was reused")
+	}
+}
+
+func TestDurableConversionRedactionPreservesFailure(t *testing.T) {
+	f := newDurableHTTPFixture(t)
+	ctx := t.Context()
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, conversionUnknownManifest)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+	repo := host + "/team/app"
+	image := repo + ":v1"
+	f.store.EnablePushExecution()
+	pool := durable.ExecutorPool{Name: "p", Limit: 1, Workers: []durable.ExecutorWorker{{UID: "w", Node: "n", Addr: "tcp://local:1234", NodeLimit: 1, WorkerLimit: 1}}}
+	if err := f.store.RegisterExecutorPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := conversionArchive(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := json.Marshal(httpBuildOptions{Conversion: true, SourceDigest: fakeImageDigest, Retry: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := f.server.durable.admission.Submit(ctx, durable.SubmitRequest{
+		Conversion: true, Image: image, RoutedTarget: image, ImageType: imageTypeNydus, Mode: defaultBuildMode,
+		Push: true, Zip: archive, ZipBytes: int64(archive.Len()), Options: opts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := f.store.ClaimExecution(ctx, "test", rec.ID, "exec", "p", []string{"w"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise runStages, terminal storage and the public task view together.
+	x, _, _, runner := newAttemptFixture(t)
+	x.store, x.files = f.store, f.files
+	x.cfg.Executor.repository, x.cfg.Executor.directPush, x.cfg.Executor.ttl = repo, true, time.Minute
+	x.publication = newTestRegistryImageChecker(host, time.Second, t.TempDir())
+	runner.err = errors.New("failed to push: unexpected status from PUT request to https://registry.example.test/v2/team/app/blobs/upload?sig=private-query: 403 Forbidden")
+	if err := x.execute(ctx, lease, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	resp, body, msg := compat.Do(f.client, http.MethodGet, "/v2/builds/"+rec.ID, nil, nil)
+	var view buildTaskView
+	if msg != "" || resp.StatusCode != http.StatusOK || json.Unmarshal(body, &view) != nil || view.Status != "failed" {
+		t.Fatalf("invalid task response: %s %s", msg, body)
+	}
+	if view.ErrorCode != "acr_http_403" || view.ErrorPhase != "push" || !view.RegistryError {
+		t.Fatalf("lost registry classification: %s", body)
+	}
+	var detail string
+	if err := f.admin.QueryRow(ctx, "SELECT detail FROM "+f.schema+".execution_attempts WHERE build_id=$1", rec.ID).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{string(body), detail} {
+		if strings.Contains(value, "https://") || strings.Contains(value, "private-query") {
+			t.Fatal("stored or returned a signed registry URL")
+		}
 	}
 }
 

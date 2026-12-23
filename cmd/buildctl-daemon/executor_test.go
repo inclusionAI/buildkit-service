@@ -65,7 +65,7 @@ func (s *attemptTestStore) CompleteExecutionOCI(context.Context, *durable.Execut
 	s.completedOCI = true
 	return nil
 }
-func (s *attemptTestStore) FinishExecution(_ context.Context, _ *durable.ExecutionLease, out durable.ExecutionOutcome, _ string, _ time.Duration) error {
+func (s *attemptTestStore) FinishExecutionWithFailure(_ context.Context, _ *durable.ExecutionLease, out durable.ExecutionOutcome, _ string, _ time.Duration, _ *durable.BuildFailureInfo) error {
 	s.outcome = out
 	return nil
 }

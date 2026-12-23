@@ -205,11 +205,7 @@ type buildCacheSummary struct {
 	FullMutableEligible bool `json:"full_mutable_eligible"`
 }
 
-type buildFailureInfo struct {
-	Code          string `json:"code"`
-	Phase         string `json:"phase"`
-	RegistryError bool   `json:"registry_error"`
-}
+type buildFailureInfo = durable.BuildFailureInfo
 
 type buildTask struct {
 	ID               string             `json:"id"`
