@@ -1,0 +1,38 @@
+internal/durable/migrations.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 75-77,104
+internal/durable/migrations/022_export_failure_info.sql
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 1-3
+cmd/buildctl-daemon/executor.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 91,627-641,780-781,787,794
+internal/durable/publication_test.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 222,225-226,251-257,331
+cmd/buildctl-daemon/executor_test.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 496-497
+  s_d1fab5f448d2b7::t_e1bdd166f4a4ab 34,69-70,533-558
+cmd/buildctl-daemon/durable_review_test.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 234
+internal/durable/publication.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 246,258,260,333-334
+internal/durable/conversion_test.go
+  s_d1fab5f448d2b7::t_359ec120d8ae4c 223-225
+cmd/buildctl-daemon/durable_conversion_test.go
+  s_d1fab5f448d2b7::t_27ca09c4b05c58 145-160,164-167,202,205-206,208-212,214-233,236-246,248-254,256-257
+internal/durable/executor_test.go
+  s_d1fab5f448d2b7::t_1283b9cb68c817 702
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "15e976bae396d17d99ebdc008d0e57e509be1fa5",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}
