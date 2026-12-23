@@ -1,0 +1,25 @@
+pkg/dockerfilepreprocess/heredoc_test.go
+  s_d1fab5f448d2b7::t_928091a0f03cd0 158,180-182,192
+pkg/dockerfilepreprocess/instructions.go
+  s_d1fab5f448d2b7::t_dbf7bcf0104fa6 46-50,52-61,63,120
+cmd/buildctl-daemon/heredoc_compat_test.go
+  s_d1fab5f448d2b7::t_89c22c3d8750fd 19-42
+pkg/dockerfilepreprocess/heredoc.go
+  s_d1fab5f448d2b7::t_dbf7bcf0104fa6 81-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "40d59e9e6b37b62a153a85dd9743041592c5e2e4",
+  "prompts": {},
+  "sessions": {
+    "s_d1fab5f448d2b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26328-3d4b-7241-9bc0-25d4820b2dd2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}
