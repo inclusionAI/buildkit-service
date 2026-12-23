@@ -74,6 +74,11 @@ func checkpointOutput(ctx context.Context, tx pgx.Tx, b *activeExecution, p Publ
 	return err
 }
 
+const expireConversionPublication = `UPDATE builds SET publishing=false,state='failed',
+	finished_at=clock_timestamp(),error='conversion publication not confirmed before deadline'
+	WHERE id=$1 AND (deadline_at+interval '45 seconds'<=clock_timestamp() OR NOT EXISTS
+		(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending'))`
+
 const publicationBuild = `SELECT id,deadline_at,publication_unknown,options @> '{"conversion":true}',
     COALESCE(options->>'referrer_digest','') FROM builds WHERE `
 
@@ -148,9 +153,7 @@ func (s *Store) claimPublication(ctx context.Context, query string, args ...any)
 			if p.Conversion {
 				// No sender can be armed after the deadline. Once its grace
 				// window closes, a new request must recheck the registry.
-				_, err = tx.Exec(ctx, `UPDATE builds SET publishing=false,state='failed',
-					finished_at=clock_timestamp(),error='conversion publication not confirmed before deadline'
-					WHERE id=$1`, p.ID)
+				_, err = tx.Exec(ctx, expireConversionPublication, p.ID)
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE builds SET publishing=false,next_run_at=clock_timestamp()+interval '2 seconds',publication_unknown=EXISTS(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending'),state='failed',finished_at=clock_timestamp(),error=CASE WHEN EXISTS(SELECT 1 FROM execution_outputs WHERE build_id=$1 AND phase='sending') THEN 'publication outcome unknown; target quarantined' ELSE 'publication deadline exceeded' END WHERE id=$1`, p.ID); err != nil {

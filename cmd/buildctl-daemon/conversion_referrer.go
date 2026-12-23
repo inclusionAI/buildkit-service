@@ -201,8 +201,10 @@ func (x *buildExecutor) publishReferrer(ctx context.Context, p durable.Publicati
 		return false, err
 	}
 	if _, err = reg.request(ctx, "manifests/"+expected.String(), body, nil); err != nil {
-		if errors.Is(err, errReferrerDenied) && p.Phase == "selected" {
-			if releaseErr := x.store.RejectReferrer(ctx, p); releaseErr != nil {
+		var denied referrerDenied
+		if errors.As(err, &denied) && p.Phase == "selected" {
+			detail := denied.Error()
+			if releaseErr := x.store.RejectReferrer(ctx, p, detail, classifyBuildFailure(detail)); releaseErr != nil {
 				return false, releaseErr
 			}
 		}

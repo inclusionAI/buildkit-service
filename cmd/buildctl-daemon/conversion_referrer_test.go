@@ -83,8 +83,30 @@ func TestConversionAdmissionRegistryAliases(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	f.server.cfg.Executor.repository = "docker.io/team/app"
+	f.server.cfg.Executor.repository = "*"
+	for _, tc := range []struct{ host, port, other string }{
+		{"registry.example.test", ":443", ":80"},
+		{"localhost", ":80", ":443"},
+	} {
+		for _, h := range []string{tc.host, tc.host + tc.port, tc.host + tc.other} {
+			checker.hostRules[h] = map[string]struct{}{h: {}}
+		}
+		for _, suffix := range []string{"/team/app:Release", "/team/app@" + fakeImageDigest} {
+			f.server.durable.admission.EntryScope = "first"
+			submit(tc.host+suffix, 202)
+			f.server.durable.admission.EntryScope = "second"
+			if got := submit(tc.host+tc.port+suffix, 202); got != `{"accepted":true}` {
+				t.Fatal(got)
+			}
+			var view buildTaskView
+			if json.Unmarshal([]byte(submit(tc.host+tc.other+suffix, 202)), &view) != nil || view.ID == "" {
+				t.Fatal(view)
+			}
+		}
+	}
+	f.server.cfg.Executor.repository = "docker.io/team/app,registry.example.test/team/app"
 	submit("registry-1.docker.io/team/app@"+fakeImageDigest, 403)
+	submit("registry.example.test:443/team/app@"+fakeImageDigest, 403)
 }
 
 func TestDigestConversionPublicationAndRecovery(t *testing.T) {
@@ -106,7 +128,8 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 		refs = append(refs, v1.Descriptor{MediaType: v1.MediaTypeImageManifest, ArtifactType: nydusReferrerType, Digest: d, Size: int64(len(raw))})
 	}
 	var puts int
-	var lost, delayed, denied, missingBootstrap, concurrent bool
+	var denied int
+	var lost, delayed, missingBootstrap, concurrent bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -130,8 +153,8 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodPut {
-			if denied {
-				w.WriteHeader(http.StatusForbidden)
+			if denied != 0 {
+				w.WriteHeader(denied)
 				return
 			}
 			body, _ := io.ReadAll(r.Body)
@@ -205,15 +228,19 @@ func TestDigestConversionPublicationAndRecovery(t *testing.T) {
 	if ok, err := x.publishOutput(ctx, q); ok || err == nil || !strings.Contains(err.Error(), "oversized Nydus referrer") || store.arms != 0 {
 		t.Fatal(ok, err)
 	}
-	mu.Lock()
-	denied = true
-	mu.Unlock()
-	store.pending = []durable.Publication{p}
-	if ok, err := x.publishOutput(ctx, p); ok || err != errReferrerDenied || len(store.pending) != 0 {
-		t.Fatal(ok, err)
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		mu.Lock()
+		denied = code
+		mu.Unlock()
+		store.pending = []durable.Publication{p}
+		ok, err := x.publishOutput(ctx, p)
+		want := durable.BuildFailureInfo{Code: fmt.Sprintf("acr_http_%d", code), Phase: "push", RegistryError: true}
+		if ok || err != referrerDenied(code) || len(store.pending) != 0 || store.denial != want || strings.Contains(err.Error(), host) {
+			t.Fatal(ok, err, store.denial)
+		}
 	}
 	mu.Lock()
-	denied = false
+	denied = 0
 	mu.Unlock()
 	for _, tc := range []string{"acknowledged", "lost response", "delayed index"} {
 		t.Run(tc, func(t *testing.T) {

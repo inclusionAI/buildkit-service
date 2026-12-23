@@ -59,6 +59,11 @@ func (s *buildServer) durableConversion(c echo.Context) error {
 	}
 	// Deduplicate registry aliases only after checking the requested name.
 	host, path, _ := strings.Cut(image, "/")
+	if registryUsesPlainHTTP(host) {
+		host = strings.TrimSuffix(host, ":80")
+	} else {
+		host = strings.TrimSuffix(host, ":443")
+	}
 	api, err := docker.DefaultHost(host)
 	if err != nil {
 		return durableHTTPError(c, err)

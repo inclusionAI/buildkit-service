@@ -14,6 +14,8 @@ import (
 // exposing its build or file identifiers.
 var ErrConversionActive = errors.New("conversion already active in another scope")
 
+var errConversionConfirming = errors.New("conversion awaiting publication confirmation")
+
 // A second entry must not charge another queue slot or return a staging ID
 // before the first entry has a durable receipt. Never hold a connection while
 // waiting on the file service. The caller supplies the admission deadline.
@@ -54,11 +56,14 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation, key
 						return nil, nil
 					}
 				case "committed":
-					previous, err := scanBuild(tx.QueryRow(ctx, selectBuild+` AND id=$1 AND (state IN ('queued','running') OR publishing)`, id))
+					previous, err := scanBuild(tx.QueryRow(ctx, selectBuild+` AND id=$1 AND (state IN ('queued','running') OR publishing) AND deadline_at>clock_timestamp()`, id))
 					if err == nil {
 						return previous, nil
 					}
 					if !errors.Is(err, pgx.ErrNoRows) {
+						return nil, err
+					}
+					if err := retireExpiredConversion(ctx, tx, id); err != nil {
 						return nil, err
 					}
 				}
@@ -85,6 +90,46 @@ func (s *Store) reserveConversion(ctx context.Context, r *UploadReservation, key
 		case <-time.After(delay):
 		}
 	}
+}
+
+// The original scope may be offline. Retire only this expired conversion
+// under its admission key, before charging the replacement to the queue.
+func retireExpiredConversion(ctx context.Context, tx pgx.Tx, id string) error {
+	var owned, publishing bool
+	err := tx.QueryRow(ctx, `SELECT execution_owner IS NOT NULL, publishing
+		FROM builds WHERE id=$1 AND options @> '{"conversion":true}'
+		AND deadline_at<=clock_timestamp() AND (state IN ('queued','running') OR publishing)
+		FOR NO KEY UPDATE`, id).Scan(&owned, &publishing)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case publishing:
+		// Check for a pending PUT after locking the build against AdvancePublication.
+		tag, err := tx.Exec(ctx, expireConversionPublication, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return errConversionConfirming
+		}
+		return err
+	case owned:
+		b, err := lockExecution(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		outcome := ExecutionCanceled
+		if b.stage != "" {
+			// Preserve suspect worker capacity until the old Solve is reconciled.
+			outcome = ExecutionUncertain
+		}
+		return b.finish(ctx, tx, outcome, "execution deadline exceeded", 0)
+	default:
+		_, err = tx.Exec(ctx, `UPDATE builds SET state='canceled',finished_at=clock_timestamp(),
+			error='context deadline exceeded' WHERE id=$1`, id)
+	}
+	return err
 }
 
 func (b *activeExecution) isConversion() bool {
@@ -155,13 +200,13 @@ func (s *Store) SkipConversionPublication(ctx context.Context, p Publication) (b
 
 // RejectReferrer releases only a definitively denied first PUT. A later
 // denial cannot rule out an earlier write whose receipt was lost.
-func (s *Store) RejectReferrer(ctx context.Context, p Publication) error {
+func (s *Store) RejectReferrer(ctx context.Context, p Publication, detail string, info BuildFailureInfo) error {
 	return s.executionTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE builds b SET publishing=false,
-            state='failed',finished_at=clock_timestamp(),error='registry denied Nydus manifest PUT'
+            state='failed',finished_at=clock_timestamp(),error=$3,failure_info=$4
             WHERE id=$1 AND publishing AND options->>'referrer_digest'=$2 AND EXISTS (
                 SELECT 1 FROM execution_outputs o WHERE o.build_id=b.id AND o.stage='nydus'
-                AND o.phase='sending' AND o.send_count=1)`, p.ID, p.Referrer)
+                AND o.phase='sending' AND o.send_count=1)`, p.ID, p.Referrer, detail, info)
 		return err
 	})
 }

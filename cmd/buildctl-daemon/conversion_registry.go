@@ -282,7 +282,11 @@ func (r *conversionRegistry) destinationExists(ctx context.Context) (bool, error
 
 const conversionMetadataLimit = 4 << 20
 
-var errReferrerDenied = errors.New("registry denied Nydus manifest PUT")
+type referrerDenied int
+
+func (status referrerDenied) Error() string {
+	return fmt.Sprintf("failed to push Nydus manifest: registry returned HTTP %d", int(status))
+}
 
 var errManifestUnknown = errors.New("manifest unknown")
 
@@ -360,7 +364,7 @@ func (r *conversionRegistry) request(ctx context.Context, path string, manifest 
 			resp.Body.Close()
 			if r.auth.AddResponses(ctx, []*http.Response{resp}) != nil {
 				if manifest != nil {
-					return nil, errReferrerDenied
+					return nil, referrerDenied(resp.StatusCode)
 				}
 				return nil, errors.New("registry authorization failed")
 			}
@@ -369,7 +373,7 @@ func (r *conversionRegistry) request(ctx context.Context, path string, manifest 
 		if manifest != nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
-				return nil, errReferrerDenied
+				return nil, referrerDenied(resp.StatusCode)
 			}
 			if resp.StatusCode != http.StatusCreated || resp.Header.Get("Docker-Content-Digest") != digest.FromBytes(manifest).String() {
 				return nil, fmt.Errorf("unconfirmed Nydus manifest PUT (HTTP %d)", resp.StatusCode)

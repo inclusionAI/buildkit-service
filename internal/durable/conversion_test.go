@@ -280,6 +280,88 @@ func TestConversionPublicationDoesNotOverwrite(t *testing.T) {
 	}
 }
 
+func TestExpiredConversionWithoutOriginalScope(t *testing.T) {
+	for _, phase := range []string{"queued", "preparing", "solving", "selected", "sending"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			a, _ := openAdmission(t)
+			a.MaxQueuedBuilds, a.KeepTTL = 1, time.Hour
+			s := a.Store
+			s.EnablePushExecution()
+			registerExecutors(t, s, 1, executorWorker("w", "n", 1, 1))
+			source := digest.FromString("source").String()
+			image := "registry.example.org/team/test@" + source
+			old, _, err := a.Submit(ctx, nativeRequest(image))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lease *ExecutionLease
+			var p Publication
+			if phase != "queued" {
+				lease = claimExecutor(t, s, a.EntryScope, old.ID, "owner", "w")
+				if err = s.PinConversionSource(ctx, lease, source); err != nil {
+					t.Fatal(err)
+				}
+				if phase != "preparing" {
+					if err = s.StartSolve(ctx, lease, "nydus"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if phase == "selected" || phase == "sending" {
+				out := Publication{Stage: "nydus", Source: lease.SolveRef("nydus"), Target: image, Digest: digest.FromString("attempt").String()}
+				if err = s.SealOutput(ctx, lease, out); err != nil {
+					t.Fatal(err)
+				}
+				p, err = s.PublicationForExecution(ctx, lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if phase == "sending" {
+					p.Referrer = digest.FromString("final").String()
+					if ok, err := s.AdvancePublication(ctx, p, false); !ok || err != nil {
+						t.Fatal(ok, err)
+					}
+					p.Phase = "sending"
+				}
+			}
+			b := *a
+			b.EntryScope = "second"
+			execSQL(t, s, `UPDATE builds SET deadline_at=now()-interval '1 second',
+				lease_until=CASE WHEN execution_owner IS NOT NULL THEN now()-interval '1 second' END WHERE id=$1`, old.ID)
+			if phase == "sending" {
+				if _, _, err := b.Submit(ctx, nativeRequest(image)); !errors.Is(err, errConversionConfirming) {
+					t.Fatal(err)
+				}
+				execSQL(t, s, "UPDATE builds SET deadline_at=now()-interval '46 seconds' WHERE id=$1", old.ID)
+			}
+			next, _, err := b.Submit(ctx, nativeRequest(image))
+			if err != nil || next.ID == old.ID || next.EntryScope != b.EntryScope {
+				t.Fatal(next, err)
+			}
+			got, err := s.GetBuild(ctx, a.EntryScope, old.ID)
+			if err != nil || (got.State != "failed" && got.State != "canceled") {
+				t.Fatal(got, err)
+			}
+			if p.ID != "" {
+				if ok, err := s.AdvancePublication(ctx, p, false); ok || err != nil {
+					t.Fatal("old publisher", ok, err)
+				}
+			} else if lease != nil {
+				if err := s.FinishExecution(ctx, lease, ExecutionFailed, "late", 0); !errors.Is(err, ErrLeaseLost) {
+					t.Fatal(err)
+				}
+			}
+			if phase == "solving" {
+				var suspects int
+				if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM execution_suspects WHERE build_id=$1", old.ID).Scan(&suspects); err != nil || suspects != 1 {
+					t.Fatal(suspects, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
 	for _, outcome := range []string{"verified", "reuse", "denied", "lost then denied"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -337,6 +419,7 @@ func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
 			if err != nil || p.Phase != "sending" || p.Referrer != expected {
 				t.Fatal(p, err)
 			}
+			denial := BuildFailureInfo{Code: "acr_http_403", Phase: "push", RegistryError: true}
 			switch outcome {
 			case "verified":
 				if ok, err := s.AdvancePublication(ctx, p, true); err != nil || !ok {
@@ -355,15 +438,19 @@ func TestDigestConversionPublicationAcrossScopes(t *testing.T) {
 					t.Fatal("stale receipt", ok, err)
 				}
 			case "denied":
-				if err := s.RejectReferrer(ctx, p); err != nil {
+				if err := s.RejectReferrer(ctx, p, "denied", denial); err != nil {
 					t.Fatal(err)
+				}
+				record, err := s.GetBuild(ctx, a.EntryScope, p.ID)
+				if err != nil || record.FailureInfo == nil || *record.FailureInfo != denial {
+					t.Fatal(record, err)
 				}
 			case "lost then denied":
 				execSQL(t, s, "UPDATE execution_outputs SET send_after=now() WHERE build_id=$1", p.ID)
 				if ok, err := s.AdvancePublication(ctx, p, false); err != nil || !ok {
 					t.Fatal(ok, err)
 				}
-				if err := s.RejectReferrer(ctx, p); err != nil {
+				if err := s.RejectReferrer(ctx, p, "denied", denial); err != nil {
 					t.Fatal(err)
 				}
 				if _, _, err := b.Submit(ctx, nativeRequest(image)); !errors.Is(err, ErrConversionActive) {

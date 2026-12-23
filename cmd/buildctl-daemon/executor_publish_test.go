@@ -240,9 +240,11 @@ func TestPublicationAnyRepository(t *testing.T) {
 type conversionPublicationStore struct {
 	directPublicationTestStore
 	arms, skips int
+	denial      durable.BuildFailureInfo
 }
 
-func (s *conversionPublicationStore) RejectReferrer(ctx context.Context, p durable.Publication) error {
+func (s *conversionPublicationStore) RejectReferrer(ctx context.Context, p durable.Publication, detail string, info durable.BuildFailureInfo) error {
+	s.denial = info
 	s.pending = nil
 	return nil
 }

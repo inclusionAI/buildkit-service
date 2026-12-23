@@ -84,7 +84,7 @@ type executorStore interface {
 	SealOutput(context.Context, *durable.ExecutionLease, durable.Publication) error
 	PublicationForExecution(context.Context, *durable.ExecutionLease) (durable.Publication, error)
 	AdvancePublication(context.Context, durable.Publication, bool) (bool, error)
-	RejectReferrer(context.Context, durable.Publication) error
+	RejectReferrer(context.Context, durable.Publication, string, durable.BuildFailureInfo) error
 	SkipConversionPublication(context.Context, durable.Publication) (bool, error)
 	StartSolve(context.Context, *durable.ExecutionLease, string) error
 	UpdateRoutedTarget(context.Context, *durable.ExecutionLease, string) error
