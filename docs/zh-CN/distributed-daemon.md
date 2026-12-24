@@ -74,7 +74,7 @@ durableExecution:
     stallRate: 1000
 ```
 
-- 默认 `off`。采样 DaemonSet 以非特权用户读取 Linux 的 /proc，要求 Normal 区水位、allocstall_normal、oom_kill 和 boot ID 可读。无宿主目录挂载和数据库凭据。控制器每 10 秒从命名空间内该 DaemonSet 的 Pod 读取 9127 端口，须允许控制器和就绪探针访问，勿对外暴露。只在可信命名空间使用。采样器请求 10m CPU，上限为 1 核。TCP 就绪探针仅检查端口监听，避免重复读取 /proc。shadow 模式下需对照预期节点数检查日志中的 ready 和 sampled，确认采样覆盖率。
+- 默认 `off`。采样 DaemonSet 以非特权用户读取 Linux 的 /proc，要求 Normal 区水位、allocstall_normal、oom_kill 和 boot ID 可读。无宿主目录挂载和数据库凭据。控制器在 shadow 模式下每 20 秒、enforce 模式下每 10 秒采样一次。相邻样本间隔超过 25 秒会重新预热，因此 shadow 漏采一轮通常会重置基线。控制器从命名空间内该 DaemonSet 的 Pod 读取 9127 端口，须允许控制器和就绪探针访问，勿对外暴露。只在可信命名空间使用。采样器请求 10m CPU，上限为 1 核。TCP 就绪探针仅检查端口监听，避免重复读取 /proc。shadow 模式下需对照预期节点数检查日志中的 ready 和 sampled，确认采样覆盖率。
 - `shadow` 记录判断，不连接数据库。`enforce` 通过一个持有 PostgreSQL 会话锁的控制器写入临时限制。每个数据库只使用一套控制器，须使用会话连接。状态按节点和本次启动计算，过期、缺失或计数回退会重新预热。控制器重启后也重新预热。
 - 单独的高 Slab 水位不干预调度。分配阻塞速率达到 stallRate 的一半，且低于 Normal low 或 MemFree 低于物理内存的 1/16（阈值最高 8 GiB）时降优先级。连续两次低于 Normal min 时暂停新分配。连续 30 秒阻塞达到 stallRate 且满足以下任一条件也暂停新分配：MemFree 低于物理内存的 1/32（阈值最高 4 GiB），或同时低于 Normal low 且可回收 Slab 占比至少 83%。oom_kill 增长还须低于 low，或同时满足低空闲内存和阻塞速率达到阈值一半。该计数含容器 OOM，不能单独证明系统 OOM。
 - 每轮按就绪采样节点数的 10% 分配保护名额，至少保留一个节点，两至九节点可保护一个。超额时仅降优先级。这是软保护，采样端与可调度 Worker 集合可能不同，旧记录在失联后最多保留 90 秒。已有任务与租约不变，全池没有可用容量时仍按原截止时间排队。

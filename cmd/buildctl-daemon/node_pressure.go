@@ -20,6 +20,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Shadow polling stays below the 25s continuity limit without changing enforcement latency.
+func pressureInterval(mode string) time.Duration {
+	if mode == "shadow" {
+		return 20 * time.Second
+	}
+	return 10 * time.Second
+}
+
 func runPressure(args []string) error {
 	fs := flag.NewFlagSet("node-pressure", flag.ContinueOnError)
 	mode := fs.String("mode", "shadow", "agent, shadow or enforce")
@@ -67,7 +75,7 @@ func runPressure(args []string) error {
 		}
 	}
 	states := map[string]*nodepressure.State{}
-	tick := time.NewTicker(10 * time.Second)
+	tick := time.NewTicker(pressureInterval(*mode))
 	defer tick.Stop()
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)

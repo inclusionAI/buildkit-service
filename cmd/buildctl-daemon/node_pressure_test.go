@@ -1,6 +1,17 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func TestPressureInterval(t *testing.T) {
+	for mode, want := range map[string]time.Duration{"shadow": 20 * time.Second, "enforce": 10 * time.Second} {
+		if got := pressureInterval(mode); got != want {
+			t.Errorf("%s interval = %v, want %v", mode, got, want)
+		}
+	}
+}
 
 func TestPressureBudgetKeepsMissingNode(t *testing.T) {
 	held := map[string]bool{"missing": true}
