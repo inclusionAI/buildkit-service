@@ -12,6 +12,8 @@ if render --set durableExecution.nodePressure.mode=enforce >/dev/null 2>&1; then
 for mode in shadow enforce; do
   out=$(render --show-only templates/durable-pressure.yaml --set "durableExecution.nodePressure.mode=$mode,durableExecution.nodePressure.nodeSelector.pool=workers")
   [[ "$out" == *"--mode=$mode"* && "$out" == *"kind: DaemonSet"* ]]
+  [[ "$out" == *'tcpSocket: {port: 9127}'* && "$out" != *'/sample,'* ]]
+  [[ "$out" == *'limits: {cpu: "1", memory: 96Mi}'* ]]
   if [[ "$mode" == shadow ]]; then
     [[ "$out" != *"database-url"* ]]
   else

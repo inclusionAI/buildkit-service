@@ -53,9 +53,9 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsUser: 65534, capabilities: {drop: ["ALL"]}}
           resources:
             requests: {cpu: 10m, memory: 32Mi}
-            limits: {cpu: 100m, memory: 96Mi}
+            limits: {cpu: "1", memory: 96Mi}
           readinessProbe:
-            httpGet: {path: /sample, port: 9127}
+            tcpSocket: {port: 9127}
 ---
 apiVersion: apps/v1
 kind: Deployment
