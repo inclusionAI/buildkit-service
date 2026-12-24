@@ -60,3 +60,29 @@
 使用 CloudNativePG 时，`postgresql.backup.enabled` 只配置对象存储。另行安排基础备份，检查最近完成的备份和 WAL 覆盖范围。恢复到隔离实例，避免接入生产执行器和推送凭据。核对恢复点的构建 ID 和状态，确认未完成任务的分片输入仍可读，并记录恢复耗时和数据缺口。
 
 参见[兼容性回归（英文）](../v1-compat-regression.md)与[运维工具（英文）](../tools.md)。
+
+## 节点内存压力保护
+
+先部署迁移 023 和支持保护的执行器，再为启用动态发现的集群配置 Helm。建议先观察实际节点，再决定是否开启限制。只选择本池 Worker 节点，并按需配置 tolerations。
+
+```yaml
+durableExecution:
+  nodePressure:
+    mode: shadow
+    nodeSelector:
+      buildkit-role: worker
+    stallRate: 1000
+```
+
+- 默认 `off`。采样 DaemonSet 以非特权用户读取 Linux 的 /proc，要求 Normal 区水位、allocstall_normal、oom_kill 和 boot ID 可读。无宿主目录挂载和数据库凭据。控制器每 10 秒从命名空间内该 DaemonSet 的 Pod 读取 9127 端口，须允许控制器和就绪探针访问，勿对外暴露。只在可信命名空间使用。
+- `shadow` 记录判断，不连接数据库。`enforce` 通过一个持有 PostgreSQL 会话锁的控制器写入临时限制。每个数据库只使用一套控制器，须使用会话连接。状态按节点和本次启动计算，过期、缺失或计数回退会重新预热。控制器重启后也重新预热。
+- 单独的高 Slab 水位不干预调度。分配阻塞速率达到 stallRate 的一半，且低于 Normal low 或 MemFree 低于物理内存的 1/16（阈值最高 8 GiB）时降优先级。连续两次低于 Normal min 时暂停新分配。连续 30 秒阻塞达到 stallRate 且满足以下任一条件也暂停新分配：MemFree 低于物理内存的 1/32（阈值最高 4 GiB），或同时低于 Normal low 且可回收 Slab 占比至少 83%。oom_kill 增长还须低于 low，或同时满足低空闲内存和阻塞速率达到阈值一半。该计数含容器 OOM，不能单独证明系统 OOM。
+- 每轮按就绪采样节点数的 10% 分配保护名额，至少保留一个节点，两至九节点可保护一个。超额时仅降优先级。这是软保护，采样端与可调度 Worker 集合可能不同，旧记录在失联后最多保留 90 秒。已有任务与租约不变，全池没有可用容量时仍按原截止时间排队。
+- 触发后至少等待 5 分钟，连续 3 分钟回到 low 以上、无新增 OOM 且阻塞低于阈值一半，按节点总并发 1、2、4、8 每两分钟放开一档，之后恢复配置上限。恢复时压力复现会重新保护。临时容量不会提高原有配额或撤销人工排空。
+- 回退到 `shadow` 或 `off` 后，最后写入的限制最多再生效 90 秒。观察控制器日志、executor_node_pressure 的有效期、排队和实际交付。保护只改变新任务选点，不保证已经运行的任务不会触发 OOM。
+
+### 单节点 Slab 回收灰度
+
+将 `durableExecution.nodePressure.onlyNode` 设为一台 Worker 的节点名，采样仍覆盖全池，控制器只对该节点决策。留空时 enforce 可影响全池。`reclaim.hostname` 必须与节点名和主机名标签一致。将 ./cmd/node-reclaim 编译为 Linux 静态程序，用同目录 Dockerfile 打包，`reclaim.image` 按摘要固定。先设 `reclaim.mode: shadow`（默认 off），不挂宿主文件。确认迁移 023 和所有执行器已升级，再单独开启调度 enforce，确认生效后才考虑 active。
+
+Chart 要求 active 与 enforce 同时配置。回收进程独立判断，不等待控制器确认或任务排空。没有 API、数据库连接或服务令牌。仅 active 挂载可写的宿主文件 /proc/sys/vm/drop_caches，以 UID 0 运行并移除全部 capabilities。每 2 秒检查一次，可回收 Slab 至少占 1/8，MemFree 低于 1/32（阈值最高 4 GiB）才考虑回收。连续 5 个间隔阻塞达到阈值且空闲内存未增长或低于 Normal low，或连续 2 个间隔低于 Normal min 或阻塞达到四倍阈值时，由独立进程同步写入 2。启动后等待 15 分钟，每次尝试后冷却 15 分钟，失败也冷却。可能淘汰热缓存并拖慢构建，无法保证硬内存上限或消除 OOM。回退时先关闭回收并确认 Pod 退出，已开始的回收无法撤销。再将调度切回 shadow，等待已有记录过期。
