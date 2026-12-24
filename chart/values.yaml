@@ -1269,6 +1269,16 @@ postgresql:
 
 # Independent durable execution control plane. Existing workloads keep their own switches.
 durableExecution:
+  nodePressure:
+    mode: "off" # off, shadow or enforce
+    onlyNode: "" # Restrict scheduling changes to this Kubernetes node name.
+    stallRate: 1000
+    reclaim:
+      mode: "off" # off, shadow or active
+      hostname: ""
+      image: "" # dedicated node-reclaim image pinned by digest
+    nodeSelector: {} # Set explicitly to worker nodes.
+    tolerations: []
   disablePDB: false
   requirePinnedImages: false
   enabled: false

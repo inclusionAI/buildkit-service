@@ -279,16 +279,17 @@ const selectExecutionWorker = `WITH live AS MATERIALIZED (
 			FROM unnest($2::text[]) WITH ORDINALITY AS candidate(uid, rank)
 				JOIN executor_pool_workers m ON m.worker=candidate.uid JOIN executor_pools p ON p.name=m.pool
 			JOIN executor_workers w ON w.uid=m.worker JOIN executor_nodes n ON n.name=w.node
+			LEFT JOIN executor_node_pressure guard ON guard.node=w.node AND guard.node_ip=w.node_ip AND guard.expires_at>statement_timestamp()
 			LEFT JOIN node_load nl ON nl.node=n.name LEFT JOIN worker_load wl ON wl.worker=w.uid
 			WHERE m.pool=$1
 			AND NOT EXISTS (SELECT 1 FROM executor_retired_workers r WHERE r.uid=w.uid)
 			AND NOT EXISTS (SELECT 1 FROM live l WHERE l.worker=w.uid AND (l.addr<>w.addr OR l.node<>w.node))
 			AND (SELECT count(*) FROM live l WHERE l.addr=w.addr)<w.capacity
 			AND (SELECT count(*) FROM live WHERE pool=$1)<p.capacity
-			AND coalesce(nl.used,0)<n.capacity AND coalesce(wl.used,0)<w.capacity
-			ORDER BY coalesce(wl.suspect,false),
+			AND coalesce(nl.used,0)<LEAST(n.capacity,NULLIF(guard.cap,-1)) AND coalesce(wl.used,0)<w.capacity
+			ORDER BY coalesce(wl.suspect,false), coalesce(guard.cap=-1,false),
 				w.uid IS NOT DISTINCT FROM (SELECT a.worker FROM execution_attempts a WHERE a.build_id=$3
 					AND a.outcome IN ('retry','uncertain','input_wait') ORDER BY a.generation DESC LIMIT 1),
-				coalesce(nl.used,0)::double precision/n.capacity,
+				coalesce(nl.used,0)::double precision/NULLIF(LEAST(n.capacity,NULLIF(guard.cap,-1)),0),
 				coalesce(wl.used,0)::double precision/w.capacity,
 				candidate.rank LIMIT 1`

@@ -1,0 +1,58 @@
+{{- $p := .Values.durableExecution.nodePressure }}
+{{- $r := $p.reclaim }}
+{{- if ne $r.mode "off" }}
+{{- if or (not .Values.durableExecution.enabled) (not (has $p.mode (list "shadow" "enforce"))) (not (has $r.mode (list "shadow" "active"))) (not $r.hostname) (ne $p.onlyNode $r.hostname) (not (regexMatch "@sha256:[a-f0-9]{64}$" $r.image)) }}
+{{- fail "reclaim needs node pressure monitoring, shadow or active mode, one hostname and a pinned image" }}
+{{- end }}
+{{- if and (eq $r.mode "active") (ne $p.mode "enforce") }}
+{{- fail "active reclaim requires enforcement" }}
+{{- end }}
+{{- if and (hasKey $p.nodeSelector "kubernetes.io/hostname") (ne (index $p.nodeSelector "kubernetes.io/hostname") $r.hostname) }}
+{{- fail "reclaim hostname conflicts with sampler selector" }}
+{{- end }}
+{{- $name := printf "%s-reclaim" .Release.Name }}
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ $name }}, namespace: {{ include "buildkit-service.namespace" . }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {buildkit-service.io/reclaim: {{ $name }}}
+  template:
+    metadata:
+      labels: {buildkit-service.io/reclaim: {{ $name }}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {{ mergeOverwrite (deepCopy $p.nodeSelector) (dict "kubernetes.io/hostname" $r.hostname) | toJson }}
+      tolerations: {{ $p.tolerations | toJson }}
+      {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
+      imagePullSecrets: {{ . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: reclaim
+          image: {{ $r.image | quote }}
+          command: ["/node-reclaim"]
+          args: ["--mode={{ $r.mode }}", "--stall-rate={{ int $p.stallRate }}"]
+          env:
+            - name: EXPECTED_NODE
+              value: {{ $p.onlyNode | quote }}
+            - name: ACTUAL_NODE
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 96Mi}
+          securityContext:
+            runAsUser: {{ ternary 0 65534 (eq $r.mode "active") }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          {{- if eq $r.mode "active" }}
+          volumeMounts: [{name: slab, mountPath: /reclaim-slab}]
+      volumes:
+        - name: slab
+          hostPath: {path: /proc/sys/vm/drop_caches, type: File}
+          {{- end }}
+{{- end }}

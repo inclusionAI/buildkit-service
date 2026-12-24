@@ -1,0 +1,96 @@
+{{- $a := .Values.durableExecution }}
+{{- $p := $a.nodePressure }}
+{{- if and $a.enabled (ne $p.mode "off") }}
+{{- if not (has $p.mode (list "shadow" "enforce")) }}{{ fail "invalid nodePressure.mode" }}{{ end }}
+{{- if or (not $a.executor.workerDiscovery.enabled) (not $p.nodeSelector) (lt (int $p.stallRate) 1) }}{{ fail "nodePressure needs workerDiscovery, nodeSelector and a positive stallRate" }}{{ end }}
+{{- $name := printf "%s-pressure" .Release.Name }}
+{{- $ns := include "buildkit-service.namespace" . }}
+{{- $image := required "pressure requires daemon image" (default $a.daemonImage $a.executor.image) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: [{{ $name }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $ns }}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+spec:
+  selector:
+    matchLabels: {buildkit-service.io/sampler: {{ $name }}}
+  template:
+    metadata:
+      labels: {buildkit-service.io/sampler: {{ $name }}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {{ $p.nodeSelector | toJson }}
+      tolerations: {{ $p.tolerations | toJson }}
+      {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
+      imagePullSecrets: {{ . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: sampler
+          image: {{ $image | quote }}
+          command: [buildctl-daemon]
+          args: [node-pressure, --mode=agent]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsUser: 65534, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: "1", memory: 96Mi}
+          readinessProbe:
+            tcpSocket: {port: 9127}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {buildkit-service.io/guard: {{ $name }}}
+  template:
+    metadata:
+      labels: {buildkit-service.io/guard: {{ $name }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- with $a.nodeSelector }}
+      nodeSelector: {{ . | toJson }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations: {{ . | toJson }}
+      {{- end }}
+      {{- with (include "buildkit-service.renderImagePullSecrets" $) }}
+      imagePullSecrets: {{ . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ $image | quote }}
+          command: [buildctl-daemon]
+          args: [node-pressure, "--mode={{ $p.mode }}", "--agents={{ $name }}", "--stall-rate={{ int $p.stallRate }}"{{ if $p.onlyNode }}, {{ printf "--only-node=%s" $p.onlyNode | quote }}{{ end }}]
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          {{- if eq $p.mode "enforce" }}
+          env:
+            - name: BUILDCTL_DURABLE_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ $a.secretName | quote }}, key: database-url}
+          {{- end }}
+{{- end }}

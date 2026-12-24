@@ -35,6 +35,10 @@ func (d *workerDiscovery) init() error {
 	if d.Port < 1 || d.Port > 65535 || d.WorkerLimit < 1 || d.NodeLimit < 1 || d.Interval < time.Second || strings.TrimSpace(d.Selector) == "" || d.Prefix == "" {
 		return errors.New("invalid Kubernetes worker discovery settings")
 	}
+	return d.initAPI()
+}
+
+func (d *workerDiscovery) initAPI() error {
 	ca, err := os.ReadFile(serviceAccountDir + "ca.crt")
 	if err != nil {
 		return err
