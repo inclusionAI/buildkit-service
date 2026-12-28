@@ -1369,7 +1369,9 @@ durableExecution:
       requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi}
       limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 512Mi}
     # Each stable ID creates one Pod, one Service and one RWO PVC.
-    # Per-shard overrides: size, storageClassName, writable.
+    # Per-shard overrides: size, storageClassName, writable, retired.
+    # Only mark an already drained, permanently decommissioned volume retired.
+    # Requires liveDirectory and writable: false. Read-only peers still participate in cleanup.
     shards:
       - id: a
 

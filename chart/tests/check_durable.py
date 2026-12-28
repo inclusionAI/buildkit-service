@@ -59,6 +59,18 @@ def check():
     assert json.loads(off[limits]["data"]["shards.json"]) == {"a": True, "b": True, "c": False}
     for manifest in (docs, off):
         assert manifest[limits]["data"]["writers.json"] == manifest[limits]["data"]["shards.json"]
+    retired = render(*ids, "filestore.shards[2].writable=false", "filestore.shards[2].retired=true")
+    assert json.loads(retired[limits]["data"]["retired.json"]) == ["c"]
+    assert retired[limits]["data"]["writers.json"] == off[limits]["data"]["writers.json"]
+    assert ("PersistentVolumeClaim", BASE + "shard-c") not in retired
+    assert retired["StatefulSet", BASE + "shard-c"]["spec"]["replicas"] == 0
+    assert retired["StatefulSet", BASE + "shard-b"] == docs["StatefulSet", BASE + "shard-b"]
+    assert retired["Deployment", BASE + "executor"] == docs["Deployment", BASE + "executor"]
+    env = retired["Deployment", BASE + "entry"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    source = next(v["valueFrom"] for v in env if v["name"] == "BUILDCTL_DURABLE_RETIRED_SHARDS")
+    assert source["configMapKeyRef"] == {"name": limits[1], "key": "retired.json"}
+    render(*ids, "filestore.shards[2].retired=true", error="retired shard requires")
+    render(*ids, "filestore.shards[2].retired=bad", error="retired must be a boolean")
     expanded = render(*ids, "filestore.shards[3].id=d", "filestore.shards[3].writable=false")
     assert [k for k in docs if docs[k] != expanded[k]] == [limits]
     assert len(expanded) == len(docs) + 3 and json.loads(expanded[limits]["data"]["shards.json"])["d"] is False

@@ -43,7 +43,7 @@ type SubmitRequest struct {
 // ObjectStore.Put returns a durable receipt with the length and SHA-256 of the stored stream.
 type ObjectStore interface {
 	Put(context.Context, string, io.Reader, int64) (FileRef, error)
-	DeleteKeyContext(context.Context, string) (bool, error)
+	DeleteAbandoned(context.Context, ReapedUpload) error
 	DeleteCommitted(context.Context, FileRef) error
 }
 
@@ -215,7 +215,7 @@ func (a *Admission) ReapOne(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	item := items[0]
-	_, err = a.Fleet.DeleteKeyContext(ctx, item.ObjectKey)
+	err = a.Fleet.DeleteAbandoned(ctx, item)
 	if errors.Is(err, ErrUploadActive) {
 		if expiry, ok := keyExpiry(item.ObjectKey); ok {
 			return item.BuildID, a.Store.deferReap(ctx, item.BuildID, expiry)

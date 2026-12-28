@@ -87,7 +87,8 @@ func NewShardHandlerWithWriteGate(shard *Shard, token string, maxBytes int64, sl
 			return
 		}
 		key, found := strings.CutPrefix(r.URL.Path, objectPrefix)
-		if !found || !validKey(key) {
+		batch := r.URL.Path == committedBatchPath && r.Method == http.MethodPost
+		if !batch && (!found || !validKey(key)) {
 			http.NotFound(w, r)
 			return
 		}
@@ -97,6 +98,10 @@ func NewShardHandlerWithWriteGate(shard *Shard, token string, maxBytes int64, sl
 		}
 		defer slots.Release()
 		w.Header().Set(shardHeader, shard.ID())
+		if batch {
+			shard.serveCommittedBatch(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodPut:
 			puts.Add(1)

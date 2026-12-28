@@ -362,6 +362,7 @@ func TestDurableHTTPLogsCatchUpAfterTerminal(t *testing.T) {
 }
 
 func TestReapDurableDrainsFullBatchesAndBacksOffWhenIdle(t *testing.T) {
+	durableDiagnostics() // Keep the process-wide log worker outside the synctest bubble.
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -572,4 +573,42 @@ func TestDurableStatusWhileOnlyWriteConnectionBlocked(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCommittedGCCadence(t *testing.T) {
+	durableDiagnostics() // Keep the process-wide log worker outside the synctest bubble.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wake := make(chan struct{}, 1)
+		var calls atomic.Int32
+		go reapCommitted(ctx, wake, func(context.Context) (int, error) {
+			switch calls.Add(1) {
+			case 1:
+				return 128, durable.ErrGCObjectDeferred
+			case 2:
+				return 128, nil
+			default:
+				return 0, nil
+			}
+		})
+		check := func(elapsed time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(elapsed)
+			synctest.Wait()
+			if got := calls.Load(); got != want {
+				t.Fatalf("after %v: got %d batches, want %d", elapsed, got, want)
+			}
+		}
+		check(59*time.Second, 0)
+		check(time.Second, 1)
+		wake <- struct{}{}
+		check(249*time.Millisecond, 1)
+		check(time.Millisecond, 2)
+		check(250*time.Millisecond, 3)
+		check(59*time.Second, 3)
+		wake <- struct{}{}
+		check(0, 4)
+		check(time.Minute, 5)
+	})
 }

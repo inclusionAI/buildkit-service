@@ -279,11 +279,11 @@ type failKeyStore struct {
 	key string
 }
 
-func (f failKeyStore) DeleteKeyContext(ctx context.Context, key string) (bool, error) {
-	if key == f.key {
-		return false, ErrNoShard
+func (f failKeyStore) DeleteAbandoned(ctx context.Context, item ReapedUpload) error {
+	if item.ObjectKey == f.key {
+		return ErrNoShard
 	}
-	return f.ObjectStore.DeleteKeyContext(ctx, key)
+	return f.ObjectStore.DeleteAbandoned(ctx, item)
 }
 
 func TestReapContinuesAfterObjectFailure(t *testing.T) {

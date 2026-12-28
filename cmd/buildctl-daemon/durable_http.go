@@ -111,7 +111,18 @@ func openDurableEntry(ctx context.Context, cfg config) (*durableEntry, error) {
 	}
 	go reapHTTPWaits(ctx, store, cfg.DurableSyncWaitTTL)
 	go reapDurable(ctx, "upload", entry.admission.ReapOne)
-	go reapDurable(ctx, "terminal", entry.admission.GCOne)
+	wake := make(chan struct{}, 1)
+	go reapCommitted(ctx, wake, entry.admission.GCBatch)
+	go reapDurable(ctx, "terminal", func(ctx context.Context) (string, error) {
+		id, err := entry.admission.RetireOne(ctx)
+		if err == nil && id != "" {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		return id, err
+	})
 	return entry, nil
 }
 
@@ -131,7 +142,9 @@ func openDurableServices(ctx, lifetime context.Context, maxConns int32) (*durabl
 func openShardFleet(ctx context.Context) (*durable.RemoteFleet, error) {
 	if prefix := os.Getenv("BUILDKIT_SHARD_SERVICE_PREFIX"); prefix != "" {
 		f := durable.NewLiveFleet(os.Getenv("BUILDCTL_DURABLE_SHARD_TOKEN"))
-		err := livelimits.WatchWriters(ctx, func(shards map[string]bool) error { return f.UpdateDirectory(prefix, shards) })
+		err := livelimits.WatchWriters(ctx, func(shards map[string]bool, retired ...string) error {
+			return f.UpdateDirectory(prefix, shards, retired...)
+		})
 		return f, err
 	}
 	var endpoints map[string]string
@@ -144,6 +157,40 @@ func openShardFleet(ctx context.Context) (*durable.RemoteFleet, error) {
 	}
 	files, err := durable.NewRemoteFleet(endpoints, os.Getenv("BUILDCTL_DURABLE_SHARD_TOKEN"), writeShards...)
 	return files, err
+}
+
+// Coalesce retirements while draining. A wakeup can shorten an idle minute,
+// but it cannot bypass the I/O budget between consecutive batches.
+func reapCommitted(ctx context.Context, wake <-chan struct{}, batch func(context.Context) (int, error)) {
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	idleWake := wake
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-idleWake:
+		case <-timer.C:
+		}
+		// A scheduled poll also services any notification already in the buffer.
+		select {
+		case <-wake:
+		default:
+		}
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		n, err := batch(attempt)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			durableDiagnosticf("durable file cleanup: %v\n", err)
+		}
+		if n > 0 && (err == nil || errors.Is(err, durable.ErrGCObjectDeferred)) {
+			idleWake = nil
+			timer.Reset(250 * time.Millisecond)
+		} else {
+			idleWake = wake
+			timer.Reset(time.Minute)
+		}
+	}
 }
 
 // A failed attempt to clean an incomplete upload must not delay terminal object GC.
