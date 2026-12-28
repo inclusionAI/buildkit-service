@@ -202,6 +202,13 @@ class Ops:
                 "writer directory must be a subset of open gates")
         return routing
 
+    @staticmethod
+    def retired(cm, shards):
+        ids = json.loads(cm["data"].get("retired.json", "[]"))
+        require(isinstance(ids, list) and all(isinstance(k, str) and shards.get(k) is False for k in ids)
+                and len(set(ids)) == len(ids), "retired shards must be distinct read-only members")
+        return ids
+
     def observe(self, pod, *cmd):
         # Only read-only verification can follow replacements. Never retry a
         # mutation or a failed exec against a still-present UID.
@@ -228,16 +235,23 @@ class Ops:
             if count < 1 or sum(self.role(p) == r for p in pods) != count:
                 pending.append(r)
         observed = [p["metadata"]["labels"][SHARD] for p in pods if self.role(p) == "filestore"]
-        if sorted(observed) != sorted(shards):
+        retired = self.retired(cm, shards)
+        if sorted(observed) != sorted(shards.keys() - set(retired)):
             pending.append("shard membership")
-        db = self.check_pods(pods, limits, shards, writers, pending)
+        for shard in retired:
+            sts = self.get("statefulset", self.release + "-durable-shard-" + shard)
+            if sts["spec"]["replicas"] or sts.get("status", {}).get("replicas", 0):
+                pending.append("retired shard still running: " + shard)
+            if self.query("shard", shard) != dict(inputs=0, uploads=0, logs=0, gc=0):
+                pending.append("retired shard still referenced: " + shard)
+        db = self.check_pods(pods, limits, shards, writers, retired, pending)
         current = self.get("cm", self.cm)["metadata"]
         require(all(current[k] == cm["metadata"][k] for k in ("uid", "resourceVersion")),
                 "configuration changed while verifying")
         show({"pending": pending, "pool": db})
         return not pending
 
-    def check_pods(self, pods, limits, shards, writers, pending):
+    def check_pods(self, pods, limits, shards, writers, retired, pending):
         executor = None
         for p in pods:
             meta = p["metadata"]
@@ -256,6 +270,8 @@ class Ops:
                     pending.append(meta["name"])
             else:
                 state = state["applied"]
+                if self.role(p) == "entry" and (state.get("retiredShards") or []) != retired:
+                    pending.append("retirement not applied: " + meta["name"])
             expected = shards if self.role(p) == "filestore" else writers
             if not state.get("twoPhaseWrites") or state["limits"] != limits or state["shards"] != expected:
                 pending.append(meta["name"])
@@ -311,6 +327,7 @@ class Ops:
             target[a.id] = a.action == "write-on"
         if key == "shards":
             require(set(target) == set(shards), "directory rollback cannot remove readers")
+            self.retired(cm, target)  # A rollback must not reopen a retired volume.
         validate(target if key == "limits" else limits, target if key == "shards" else shards)
         before = data[key]
         if switching:
@@ -430,16 +447,20 @@ def main():
         return
     if args.action == "show":
         cm, limits, shards = ops.config()
-        show(dict(limits=limits, shards=shards, writers=ops.writers(cm, limits, shards), pool=ops.query("pool", ops.pool)))
+        show(dict(limits=limits, shards=shards, writers=ops.writers(cm, limits, shards),
+                  retired=ops.retired(cm, shards), pool=ops.query("pool", ops.pool)))
     elif args.action == "verify":
         ops.wait_verified()
     elif args.action == "references":
-        _, _, shards = ops.config()
+        cm, _, shards = ops.config()
         require(args.id in shards, "unknown shard")
         matching = [p for p in ops.pods() if p["metadata"]["labels"].get(SHARD) == args.id]
-        require(len(matching) == 1 and ready(matching[0]), "shard unavailable")
-        state = ops.local(matching[0], "status")
-        show(dict(references=ops.query("shard", args.id), active=state["active"], writable=state["writable"]))
+        if not matching and args.id in ops.retired(cm, shards):
+            show(dict(references=ops.query("shard", args.id), retired=True))
+        else:
+            require(len(matching) == 1 and ready(matching[0]), "shard unavailable")
+            state = ops.local(matching[0], "status")
+            show(dict(references=ops.query("shard", args.id), active=state["active"], writable=state["writable"]))
     elif args.action in ("drain", "resume", "status"):
         ops.pod()
     else:

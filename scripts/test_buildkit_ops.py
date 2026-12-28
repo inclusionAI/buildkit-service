@@ -242,6 +242,30 @@ class Tests(unittest.TestCase):
         self.o.local = local
         return applied
 
+    def test_retirement_requires_retired_volume_and_entry_ack(self):
+        applied = self.setup_verify()
+        self.cm["data"]["retired.json"] = '["b"]'
+        self.o.query.return_value = dict(inputs=0, uploads=0, logs=0, gc=0)
+        get = self.o.get
+        self.o.get = lambda kind, name: {"spec": {"replicas": 0}} if kind == "statefulset" else get(kind, name)
+        self.assertFalse(self.o.verify())
+        self.o.pods.return_value.pop(1)
+        self.assertFalse(self.o.verify())
+        applied["retiredShards"] = ["b"]
+        self.assertTrue(self.o.verify())
+        self.o.query.return_value["gc"] = 1
+        self.assertFalse(self.o.verify())
+        self.o.query.return_value["gc"] = 0
+        self.o.get = get
+        self.assertFalse(self.o.verify())
+        self.args.action, self.args.id = "write-on", "b"
+        with self.assertRaisesRegex(ValueError, "retired"):
+            self.o.change()
+        for raw in ('["missing"]', '["a"]', '["b","b"]', "null"):
+            self.cm["data"]["retired.json"] = raw
+            with self.assertRaisesRegex(ValueError, "retired"):
+                self.o.verify()
+
     def test_verify_process_and_database(self):
         applied = self.setup_verify()
         with self.assertRaisesRegex(ValueError, "superseded"):

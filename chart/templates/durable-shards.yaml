@@ -24,6 +24,7 @@
 {{- $name := printf "%s-durable-shard-%s" $.Release.Name $id }}
 {{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $id)) }}{{ fail (printf "invalid durable shard resource name: %s" $name) }}{{ end }}
 {{- $selector := dict "durable.buildkit/instance" $.Release.Name "durable.buildkit/shard" $id "durable.buildkit/role" "filestore" }}
+{{- if not $shard.retired }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -42,6 +43,7 @@ spec:
   resources:
     requests:
       storage: {{ $size | quote }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -60,7 +62,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ include "buildkit-service.namespace" $ }}
 spec:
-  replicas: 1
+  replicas: {{ if $shard.retired }}0{{ else }}1{{ end }}
   serviceName: {{ $name }}
   selector:
     matchLabels: {{ $selector | toJson }}

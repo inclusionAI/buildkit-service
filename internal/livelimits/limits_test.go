@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+func TestWatchWritersRejectsInvalidRetirements(t *testing.T) {
+	for _, invalid := range []string{"null", "", "{}", "[true]"} {
+		t.Setenv("BUILDCTL_DURABLE_RETIRED_SHARDS", invalid)
+		if err := WatchWriters(t.Context(), nil); err == nil {
+			t.Fatalf("accepted %q", invalid)
+		}
+	}
+}
+
 func TestDrainAndGrow(t *testing.T) {
 	g := New(3)
 	for range 3 {

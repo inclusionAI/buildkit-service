@@ -17,8 +17,13 @@ data:
   limits.json: {{ $a.liveLimits.limits | toJson | quote }}
   {{- if $a.filestore.liveDirectory }}
   {{- $directory := dict }}
+  {{- $retired := list }}
   {{- range $shard := $a.filestore.shards }}
+  {{- if $shard.retired }}{{ $retired = append $retired $shard.id }}{{ end }}
   {{- $_ := set $directory $shard.id (or (not (hasKey $shard "writable")) $shard.writable) }}
+  {{- end }}
+  {{- if $retired }}
+  retired.json: {{ $retired | toJson | quote }}
   {{- end }}
   writers.json: {{ $directory | toJson | quote }}
   shards.json: {{ $directory | toJson | quote }}

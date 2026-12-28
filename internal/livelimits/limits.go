@@ -44,9 +44,10 @@ func Parse(data []byte) (Config, error) {
 // One daemon per process. Publish only after a callback commits the change.
 var appliedLimits atomic.Pointer[Config]
 var appliedDirectory atomic.Pointer[map[string]bool]
+var appliedRetired atomic.Pointer[[]string]
 
 func Applied() map[string]any {
-	return map[string]any{"limits": appliedLimits.Load(), "shards": appliedDirectory.Load(), "twoPhaseWrites": true}
+	return map[string]any{"limits": appliedLimits.Load(), "shards": appliedDirectory.Load(), "twoPhaseWrites": true, "retiredShards": appliedRetired.Load()}
 }
 
 func Watch(ctx context.Context, apply func(Config)) error {
@@ -72,8 +73,22 @@ func WatchDirectory(ctx context.Context, apply func(map[string]bool) error) erro
 	return watchDirectory(ctx, "shards.json", apply)
 }
 
-func WatchWriters(ctx context.Context, apply func(map[string]bool) error) error {
-	return watchDirectory(ctx, "writers.json", apply)
+// Retirements require an entry rollout. Validate them against every routing
+// revision so a stale tombstone can never silently exclude a new writer.
+func WatchWriters(ctx context.Context, apply func(map[string]bool, ...string) error) error {
+	var retired []string
+	if raw, ok := os.LookupEnv("BUILDCTL_DURABLE_RETIRED_SHARDS"); ok {
+		if json.Unmarshal([]byte(raw), &retired) != nil || retired == nil {
+			return errors.New("invalid retired shard list")
+		}
+	}
+	return watchDirectory(ctx, "writers.json", func(shards map[string]bool) error {
+		if err := apply(shards, retired...); err != nil {
+			return err
+		}
+		appliedRetired.Store(&retired)
+		return nil
+	})
 }
 
 func watchDirectory(ctx context.Context, name string, apply func(map[string]bool) error) error {

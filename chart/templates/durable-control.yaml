@@ -26,9 +26,15 @@
 {{- $base := printf "%s-durable" .Release.Name }}
 {{- $urls := dict }}
 {{- $writes := list }}
+{{- $hasRetired := false }}
 {{- range $shard := $a.filestore.shards }}
 {{- $id := required "Durable shard ID is required" $shard.id }}
 {{- if and (hasKey $shard "writable") (not (kindIs "bool" $shard.writable)) }}{{ fail "writable must be a boolean" }}{{ end }}
+{{- if and (hasKey $shard "retired") (not (kindIs "bool" $shard.retired)) }}{{ fail "retired must be a boolean" }}{{ end }}
+{{- if $shard.retired }}
+{{- if or (not $a.filestore.liveDirectory) (not (hasKey $shard "writable")) $shard.writable }}{{ fail "retired shard requires liveDirectory and writable=false" }}{{ end }}
+{{- $hasRetired = true }}
+{{- end }}
 {{- if hasKey $urls $id }}{{ fail (printf "duplicate durable shard ID: %s" $id) }}{{ end }}
 {{- $_ := set $urls $id (printf "http://%s-shard-%s:9011" $base $id) }}
 {{- if or (not (hasKey $shard "writable")) $shard.writable }}{{ $writes = append $writes $id }}{{ end }}
@@ -180,6 +186,11 @@ spec:
               valueFrom:
                 secretKeyRef: {name: {{ $secret | quote }}, key: shard-token}
             {{- if $a.filestore.liveDirectory }}
+            {{- if and $entry $hasRetired }}
+            - name: BUILDCTL_DURABLE_RETIRED_SHARDS
+              valueFrom:
+                configMapKeyRef: {name: "{{ $base }}-limits", key: retired.json}
+            {{- end }}
             - {name: BUILDKIT_SHARD_SERVICE_PREFIX, value: "{{ $base }}-shard-"}
             {{- else }}
             - {name: BUILDCTL_DURABLE_SHARDS, value: {{ $urls | toJson | quote }}}

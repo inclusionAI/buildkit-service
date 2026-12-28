@@ -482,6 +482,11 @@ func (f *Fleet) DeleteCommitted(ctx context.Context, ref FileRef) error {
 	return ErrNotFound
 }
 
+func (f *Fleet) DeleteAbandoned(ctx context.Context, item ReapedUpload) error {
+	_, err := f.DeleteKeyContext(ctx, item.ObjectKey)
+	return err
+}
+
 // DeleteKey checks every shard because admission can redirect an upload after the initial
 // reservation.
 func (f *Fleet) DeleteKey(key string) (bool, error) {

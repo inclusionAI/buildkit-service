@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ type RemoteFleet struct {
 	writers   sync.WaitGroup // used only on immutable snapshots
 	endpoints map[string]string
 	ids       []string
+	reapIDs   []string // possible owners of an abandoned upload, including read-only shards
 	writeIDs  []string
 	token     string
 	client    *http.Client
@@ -63,6 +65,7 @@ func NewRemoteFleet(endpoints map[string]string, token string, writeIDs ...strin
 		f.ids = append(f.ids, id)
 	}
 	sort.Strings(f.ids)
+	f.reapIDs = f.ids
 	if len(writeIDs) == 0 {
 		f.writeIDs = f.ids
 	} else {
@@ -107,7 +110,7 @@ func (f *RemoteFleet) PinWriter() (*RemoteFleet, func()) {
 
 // Only add readers or change write eligibility. Never accept URLs from the
 // hot configuration, or allow a refresh to orphan an existing reader.
-func (f *RemoteFleet) UpdateDirectory(prefix string, shards map[string]bool) error {
+func (f *RemoteFleet) UpdateDirectory(prefix string, shards map[string]bool, retired ...string) error {
 	endpoints := make(map[string]string, len(shards))
 	var writes []string
 	for id, writable := range shards {
@@ -131,6 +134,18 @@ func (f *RemoteFleet) UpdateDirectory(prefix string, shards map[string]bool) err
 	next, err := NewRemoteFleet(endpoints, f.token, writes...)
 	if err != nil {
 		return err
+	}
+	// Retirement is stronger than closing a write gate. Keep all addresses for
+	// explicit owner operations, but no longer probe a decommissioned volume.
+	if len(retired) > 0 {
+		retiredIDs := make(map[string]bool, len(retired))
+		for _, id := range retired {
+			if writable, ok := shards[id]; !ok || writable || retiredIDs[id] {
+				return fmt.Errorf("retired shard %q must be a distinct read-only member", id)
+			}
+			retiredIDs[id] = true
+		}
+		next.reapIDs = slices.DeleteFunc(slices.Clone(next.ids), func(id string) bool { return retiredIDs[id] })
 	}
 	if old := f.Snapshot(); old.client != nil {
 		next.client = old.client
@@ -390,8 +405,25 @@ func (f *RemoteFleet) deleteFromShard(ctx context.Context, id, key string) (bool
 	return removed, err
 }
 
+func (f *RemoteFleet) DeleteAbandoned(ctx context.Context, item ReapedUpload) error {
+	f = f.Snapshot()
+	// Never discard a reservation naming an owner outside the cleanup set.
+	if item.FileStoreID != "" && !slices.Contains(f.reapIDs, item.FileStoreID) {
+		return fmt.Errorf("%w: unresolved upload owner %q", ErrNoShard, item.FileStoreID)
+	}
+	_, err := f.deleteAcross(ctx, item.ObjectKey, f.reapIDs)
+	return err
+}
+
 func (f *RemoteFleet) DeleteKeyContext(ctx context.Context, key string) (bool, error) {
 	f = f.Snapshot()
+	return f.deleteAcross(ctx, key, f.ids)
+}
+
+func (f *RemoteFleet) deleteAcross(ctx context.Context, key string, ids []string) (bool, error) {
+	if len(ids) == 0 {
+		return false, ErrNoShard
+	}
 	if !validKey(key) {
 		return false, errors.New("invalid object key")
 	}
@@ -401,8 +433,8 @@ func (f *RemoteFleet) DeleteKeyContext(ctx context.Context, key string) (bool, e
 		removed bool
 		err     error
 	}
-	results := make(chan result, len(f.ids))
-	for _, id := range f.ids {
+	results := make(chan result, len(ids))
+	for _, id := range ids {
 		go func() {
 			removed, err := f.deleteFromShard(ctx, id, key)
 			results <- result{removed, err}
@@ -410,7 +442,7 @@ func (f *RemoteFleet) DeleteKeyContext(ctx context.Context, key string) (bool, e
 	}
 	var removed, active bool
 	var failure error
-	for range f.ids {
+	for range ids {
 		result := <-results
 		removed = removed || result.removed
 		if errors.Is(result.err, ErrUploadActive) {

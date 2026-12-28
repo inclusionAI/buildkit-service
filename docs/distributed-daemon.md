@@ -33,6 +33,24 @@ Use a Nydus-capable Worker and disable routing in the default mode. Configure th
 - Recovery after lease expiry can repeat execution under the same ID, subject to the remaining deadline and retry budget. Recovery requires access to the original input shard.
 - In direct push mode, a successful Solve and a valid exporter digest establish delivery. Confirmed registry HTTP 500, 502 and 504 errors can trigger backoff under the same ID. A broken pipe alone does not establish a registry failure.
 
+### File cleanup
+
+Each entry checks for expired builds and abandoned uploads once a minute when idle. These independent loops process up to 64 steps and wait one second after a full pass. Retiring a build records its file references before dropping its metadata and wakes a separate collector. Successful inputs can be reclaimed before the logs expire.
+
+The collector claims up to 128 committed files in its scope for 15 seconds, releases the database connection and contacts up to four owners concurrently. Each owner unlinks its files and syncs the directory once. Only confirmed objects from the same claim leave the queue. A failed sync or lost reply is safe to retry. The collector waits 250 ms between nonempty batches and polls once a minute when idle.
+
+For a rolling upgrade, update file shards first to use the batch endpoint immediately. Older shards that return HTTP 404 for the batch path still accept individual deletes. No change to retention or to the public build API is required.
+
+### Retiring a file shard
+
+An interrupted upload can leave bytes on any former writer. Setting `writable: false` stops new assignments but keeps the shard in abandoned-upload cleanup. A missing response from a read-only member leaves the reservation pending.
+
+1. With the live directory enabled, stop new writes via `write-off`. Verify the routing and storage gates, wait for active requests to finish, and check `references` until inputs, uploads, log chunks and queued deletions reach zero. Resolve any unconfirmed uploads that might still need the volume before decommissioning it.
+2. Only after permanently decommissioning the volume, keep its ID in `durableExecution.filestore.shards` with `writable: false` and `retired: true`. Never use retirement for an outage. The chart keeps the Service and a zero-replica StatefulSet, omits the PVC manifest and leaves existing claims under the Helm keep policy.
+3. Roll entries one at a time after draining them. Each reads `retired.json` through `BUILDCTL_DURABLE_RETIRED_SHARDS` at startup. Run `verify` to check the applied list on every entry, zero replicas and zero references. Do not reuse a retired ID.
+
+Entries omit retired shards from abandoned-upload broadcasts. A reservation naming a retired owner remains pending. Reads and committed deletions still address the recorded owner. To reverse the configuration, restore the original data and read-only service, remove the retirement marker, roll entries and verify before allowing writes.
+
 ### Conversion recovery
 
 When a conversion fails, the executor classifies the error before redacting diagnostics that contain URLs or query parameters. The task API reads `error_code`, `error_phase` and `registry_error` from the separately saved classification. Older records retain the text-based fallback.
